@@ -485,10 +485,48 @@ fn domain_spec(spec: &str, term: &str) -> Result<String, String> {
     if spec.is_empty() {
         return Err(format!("`{term}` needs a domain"));
     }
+    if !valid_macros(spec) {
+        return Err(format!("`{term}` has a malformed macro"));
+    }
     if !spec.contains('%') && !valid_name(&normalize(spec)) {
         return Err(format!("`{term}` does not name a valid domain"));
     }
     Ok(spec.to_owned())
+}
+
+/// RFC 7208 section 7.1: `%%`, `%_`, `%-`, or `%{` letter, digits, an
+/// optional `r`, delimiters `}`. Any other `%` is a permerror.
+fn valid_macros(spec: &str) -> bool {
+    let mut parts = spec.split('%');
+    parts.next();
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            // `%%`: what follows is literal text.
+            if parts.next().is_none() {
+                return false;
+            }
+            continue;
+        }
+        if part.starts_with(['_', '-']) {
+            continue;
+        }
+        let Some((body, _)) = part.strip_prefix('{').and_then(|p| p.split_once('}')) else {
+            return false;
+        };
+        let Some(rest) =
+            body.strip_prefix(|c: char| "slodiphcrtv".contains(c.to_ascii_lowercase()))
+        else {
+            return false;
+        };
+        let digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let zero = digits.len() < rest.len()
+            && rest[..rest.len() - digits.len()].bytes().all(|b| b == b'0');
+        let delimiters = digits.strip_prefix(['r', 'R']).unwrap_or(digits);
+        if zero || !delimiters.chars().all(|c| ".-+,/_=".contains(c)) {
+            return false;
+        }
+    }
+    true
 }
 
 fn parse_mechanism(term: &str) -> Result<Mechanism, String> {
@@ -620,6 +658,8 @@ struct Walk<'a> {
     per_sender: Vec<String>,
     /// Terms that let the whole internet pass.
     open: Vec<String>,
+    /// Terms that would, had their lookup not failed.
+    maybe_open: Vec<String>,
     ptr: bool,
 }
 
@@ -638,6 +678,7 @@ impl<'a> Walk<'a> {
             void_unchecked: Vec::new(),
             per_sender: Vec::new(),
             open: Vec::new(),
+            maybe_open: Vec::new(),
             ptr: false,
         }
     }
@@ -668,11 +709,16 @@ impl<'a> Walk<'a> {
                     self.address(domain, Some(spec), "exists", false);
                     // A name that does not depend on the sender matches
                     // for all of them.
-                    if grants
-                        && let Some(target) = expand(spec, domain)
-                        && matches!(self.look.get(&target, Kind::A), Answer::Records(_))
-                    {
-                        self.open.push(format!("`exists:{target}` in {domain}"));
+                    if grants && let Some(target) = expand(spec, domain) {
+                        match self.look.get(&target, Kind::A) {
+                            Answer::Records(_) => {
+                                self.open.push(format!("`exists:{target}` in {domain}"));
+                            }
+                            Answer::Failed(_) => {
+                                self.maybe_open.push(format!("exists:{target}"));
+                            }
+                            Answer::NoData | Answer::NxDomain => {}
+                        }
                     }
                 }
                 Mechanism::Mx(spec) => self.mx(domain, spec.as_deref()),
@@ -946,6 +992,14 @@ fn report_spf_all<'r>(
             Status::Fail,
             walk.open.join(", "),
             "every server on the internet passes SPF as this domain",
+        );
+    }
+    if !walk.maybe_open.is_empty() {
+        return report.add(
+            "spf.all",
+            Status::Unknown,
+            format!("lookup failed for {}", walk.maybe_open.join(", ")),
+            "if the name exists, every server on the internet passes SPF as this domain",
         );
     }
     let (status, observed, detail) = match terminal {
@@ -1991,10 +2045,40 @@ mod tests {
         };
         let open = audit("v=spf1 exists:on.example.net -all");
         expect(&open, "spf.all", Status::Fail);
+        let failed = Zone::mail("v=spf1 exists:on.example.net -all")
+            .set("on.example.net", Kind::A, timeout())
+            .audit(&[]);
+        expect(&failed, "spf.all", Status::Unknown);
         let denied = audit("v=spf1 -exists:on.example.net -all");
         expect(&denied, "spf.all", Status::Pass);
         let per_sender = audit("v=spf1 exists:%{i}.example.net -all");
         expect(&per_sender, "spf.all", Status::Pass);
+    }
+
+    #[test]
+    fn spf_malformed_macros_are_a_permerror() {
+        for spec in [
+            "%{i}.example.net",
+            "%{ir}.%{v}._spf.%{d2}",
+            "%{l1r-}.example.net",
+            "a%%b%_c%-d.example.net",
+            "100%%{i}.example.net",
+            "%{D}.example.net",
+        ] {
+            assert!(valid_macros(spec), "{spec}");
+        }
+        for spec in [
+            "%{i.example.net",
+            "%i.example.net",
+            "%{x}.example.net",
+            "%{d0}.a",
+            "a%",
+            "%{}.a",
+        ] {
+            assert!(!valid_macros(spec), "{spec}");
+        }
+        let report = Zone::mail("v=spf1 exists:%{i.spf.example.net -all").audit(&[]);
+        expect(&report, "spf.record", Status::Fail);
     }
 
     #[test]
