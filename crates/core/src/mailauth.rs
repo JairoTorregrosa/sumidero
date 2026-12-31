@@ -994,14 +994,6 @@ fn report_spf_all<'r>(
             "every server on the internet passes SPF as this domain",
         );
     }
-    if !walk.maybe_open.is_empty() {
-        return report.add(
-            "spf.all",
-            Status::Unknown,
-            format!("lookup failed for {}", walk.maybe_open.join(", ")),
-            "if the name exists, every server on the internet passes SPF as this domain",
-        );
-    }
     let (status, observed, detail) = match terminal {
         Terminal::All(Qualifier::Fail) => (Status::Pass, "-all", "other senders are rejected"),
         Terminal::All(Qualifier::SoftFail) => (
@@ -1033,6 +1025,15 @@ fn report_spf_all<'r>(
             "cannot tell how other senders are treated",
         ),
     };
+    // A failure already known stays a failure, whatever the lost lookup says.
+    if status != Status::Fail && !walk.maybe_open.is_empty() {
+        return report.add(
+            "spf.all",
+            Status::Unknown,
+            format!("lookup failed for {}", walk.maybe_open.join(", ")),
+            "if the name exists, every server on the internet passes SPF as this domain",
+        );
+    }
     report.add("spf.all", status, observed, detail)
 }
 
@@ -2049,6 +2050,12 @@ mod tests {
             .set("on.example.net", Kind::A, timeout())
             .audit(&[]);
         expect(&failed, "spf.all", Status::Unknown);
+        for bad in [" ?all", ""] {
+            let known = Zone::mail(&format!("v=spf1 exists:on.example.net{bad}"))
+                .set("on.example.net", Kind::A, timeout())
+                .audit(&[]);
+            expect(&known, "spf.all", Status::Fail);
+        }
         let denied = audit("v=spf1 -exists:on.example.net -all");
         expect(&denied, "spf.all", Status::Pass);
         let per_sender = audit("v=spf1 exists:%{i}.example.net -all");
