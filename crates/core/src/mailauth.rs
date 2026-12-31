@@ -818,13 +818,8 @@ fn check_spf(domain: &str, mx: Mx, look: &Lookups<'_>, report: &mut Report) -> b
                 finding.detail += "; it has no mail, so deny every sender";
                 finding.publish = deny_all();
             } else {
-                finding.detail += "; list your senders and end the record with -all or ~all";
-                if mx == Mx::Missing {
-                    let _ = write!(
-                        finding.detail,
-                        "; only if nothing ever sends as this domain, publish `{SPF_DENY_ALL}`"
-                    );
-                }
+                finding.detail += "; list your senders and end the record with -all or ~all, or \
+                                   publish only -all if nothing ever sends as this domain";
             }
             return no_mail;
         }

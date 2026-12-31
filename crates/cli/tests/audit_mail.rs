@@ -104,7 +104,13 @@ async fn audits_over_the_configured_upstream_with_semantic_exit_codes() {
     assert_eq!(code, Some(10), "no key among the common selectors");
     assert_eq!(finding(&no_selector, "dkim.search")["status"], "unknown");
 
-    // The testkit knows no records for this name: exists, no MX.
+    // The testkit knows no records for a name it was not given: it exists
+    // and has no MX, which does not say that it sends nothing.
+    let (_, unclear) = w.json(&["example.net"]).await;
+    let publish = &finding(&unclear, "spf.record")["publish"];
+    assert_eq!(*publish, Value::Null, "{unclear:#}");
+
+    up.add_mx("example.org", &["."]);
     let (code, bare) = w.json(&["example.org"]).await;
     assert_eq!(code, Some(9));
     let spf = &finding(&bare, "spf.record")["publish"];
