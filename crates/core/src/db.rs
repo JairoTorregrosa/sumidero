@@ -406,7 +406,7 @@ fn migrate_schema(conn: &Connection, from: u32) -> Result<(), DbError> {
         let has_column = conn
             .prepare("SELECT * FROM daemon_stats LIMIT 0")?
             .column_names()
-            .contains(&"log_events_dropped_recent");
+            .any(|name| name == "log_events_dropped_recent");
         if !has_column {
             conn.execute(
                 "ALTER TABLE daemon_stats \
@@ -454,7 +454,7 @@ fn migrate_schema(conn: &Connection, from: u32) -> Result<(), DbError> {
         let has_column = conn
             .prepare("SELECT * FROM daemon_stats LIMIT 0")?
             .column_names()
-            .contains(&"runtime_json");
+            .any(|name| name == "runtime_json");
         if !has_column {
             conn.execute(
                 "ALTER TABLE daemon_stats ADD COLUMN runtime_json TEXT NOT NULL DEFAULT '{}'",
@@ -469,7 +469,7 @@ fn migrate_schema(conn: &Connection, from: u32) -> Result<(), DbError> {
         let has_column = conn
             .prepare("SELECT * FROM queries LIMIT 0")?
             .column_names()
-            .contains(&"category");
+            .any(|name| name == "category");
         if !has_column {
             conn.execute("ALTER TABLE queries ADD COLUMN category TEXT", [])?;
         }

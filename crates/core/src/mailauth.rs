@@ -603,6 +603,12 @@ struct Walk<'a> {
     stack: Vec<String>,
     lookups: usize,
     voids: Vec<String>,
+    /// `a` terms with addresses in one family only: void for a sender on
+    /// the other, IPv4 or IPv6.
+    voids_v4: Vec<String>,
+    voids_v6: Vec<String>,
+    /// `mx` terms, whose hosts' own addresses are not looked up.
+    mx_hosts: bool,
     /// Certain permerrors.
     errors: Vec<String>,
     /// Records behind `include`/`redirect=` that could not be read.
@@ -624,6 +630,9 @@ impl<'a> Walk<'a> {
             stack: Vec::new(),
             lookups: 0,
             voids: Vec::new(),
+            voids_v4: Vec::new(),
+            voids_v6: Vec::new(),
+            mx_hosts: false,
             errors: Vec::new(),
             unread: Vec::new(),
             void_unchecked: Vec::new(),
@@ -735,6 +744,13 @@ impl<'a> Walk<'a> {
             answers.push(self.look.get(&target, Kind::Aaaa));
         }
         if answers.iter().any(|a| matches!(a, Answer::Records(_))) {
+            for (answer, list) in answers.iter().zip([&mut self.voids_v4, &mut self.voids_v6]) {
+                match answer {
+                    Answer::Records(_) => {}
+                    Answer::NoData | Answer::NxDomain => list.push(format!("{term}:{target}")),
+                    Answer::Failed(_) => self.void_unchecked.push(format!("{term}:{target}")),
+                }
+            }
             return;
         }
         let list = if answers.iter().any(|a| matches!(a, Answer::Failed(_))) {
@@ -760,7 +776,7 @@ impl<'a> Walk<'a> {
                     hosts.len()
                 ));
             }
-            Answer::Records(_) => {}
+            Answer::Records(_) => self.mx_hosts = true,
         }
     }
 }
@@ -992,7 +1008,21 @@ fn report_spf_limits(walk: &Walk<'_>, report: &mut Report) {
         );
     }
 
+    report_spf_voids(walk, report);
+    if walk.mx_hosts
+        && let Some(voids) = report.findings.last_mut()
+    {
+        voids.detail += "; whether the hosts behind `mx` terms have addresses was not checked";
+    }
+}
+
+fn report_spf_voids(walk: &Walk<'_>, report: &mut Report) {
     let voids = walk.voids.len();
+    let (family, one_family) = if walk.voids_v6.len() >= walk.voids_v4.len() {
+        ("IPv6", &walk.voids_v6)
+    } else {
+        ("IPv4", &walk.voids_v4)
+    };
     let observed = if voids == 0 {
         "no void lookups".to_owned()
     } else {
@@ -1005,10 +1035,21 @@ fn report_spf_limits(walk: &Walk<'_>, report: &mut Report) {
             observed,
             format!("over the limit of {SPF_VOID_LIMIT}: receivers may return permerror"),
         );
+    } else if voids + one_family.len() > SPF_VOID_LIMIT {
+        report.add(
+            "spf.void_lookups",
+            Status::Warn,
+            observed,
+            format!(
+                "a sender on {family} finds no address at {} more, over the limit of \
+                 {SPF_VOID_LIMIT}: receivers may return permerror for it; use ip4: or ip6: instead",
+                one_family.join(", ")
+            ),
+        );
     } else if !walk.unread.is_empty()
         || !walk.void_unchecked.is_empty()
-        || voids + walk.per_sender.len() > SPF_VOID_LIMIT
-        || n > SPF_FOLLOW_LIMIT
+        || voids + one_family.len() + walk.per_sender.len() > SPF_VOID_LIMIT
+        || walk.lookups > SPF_FOLLOW_LIMIT
     {
         let mut unchecked = walk.unread.clone();
         unchecked.extend(walk.void_unchecked.iter().cloned());
@@ -1904,6 +1945,38 @@ mod tests {
             let report = Zone::mail(&format!("{spf} -all")).audit(&[]);
             expect(&report, "spf.void_lookups", status);
         }
+    }
+
+    #[test]
+    fn spf_void_lookups_of_a_sender_on_the_other_family() {
+        let audit = |hosts: usize, v6: &Answer| {
+            let mut spf = "v=spf1".to_owned();
+            for i in 0..hosts {
+                let _ = write!(spf, " a:h{i}.example.net");
+            }
+            let mut zone = Zone::mail(&format!("{spf} -all"));
+            for i in 0..hosts {
+                let host = format!("h{i}.example.net");
+                zone = zone.set(&host, Kind::A, records(&["192.0.2.1"])).set(
+                    &host,
+                    Kind::Aaaa,
+                    v6.clone(),
+                );
+            }
+            zone.audit(&[])
+        };
+        expect(&audit(2, &Answer::NoData), "spf.void_lookups", Status::Pass);
+        expect(&audit(3, &Answer::NoData), "spf.void_lookups", Status::Warn);
+        expect(&audit(1, &timeout()), "spf.void_lookups", Status::Unknown);
+        let both = audit(3, &records(&["2001:db8::1"]));
+        expect(&both, "spf.void_lookups", Status::Pass);
+    }
+
+    #[test]
+    fn spf_void_lookups_say_mx_hosts_were_not_checked() {
+        let report = Zone::mail("v=spf1 mx -all").audit(&[]);
+        let voids = finding(&report, "spf.void_lookups");
+        assert!(voids.detail.contains("not checked"), "{voids:#?}");
     }
 
     #[test]

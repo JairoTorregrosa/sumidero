@@ -18,7 +18,7 @@ hickory-resolver = { version = "0.26", features = [
   "quic-ring",
   "webpki-roots",
 ] }
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = "0.6"
