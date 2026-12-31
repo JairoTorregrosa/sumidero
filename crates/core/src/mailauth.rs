@@ -22,6 +22,8 @@ use serde::Serialize;
 /// Selectors tried besides the ones the caller names. DNS cannot list a
 /// domain's selectors, so this only covers common provider defaults.
 pub const WELL_KNOWN_SELECTORS: &[&str] = &[
+    "clk",
+    "clk2",
     "default",
     "dkim",
     "google",
@@ -29,6 +31,7 @@ pub const WELL_KNOWN_SELECTORS: &[&str] = &[
     "k2",
     "k3",
     "mail",
+    "resend",
     "s1",
     "s2",
     "selector1",
@@ -317,8 +320,8 @@ pub fn evaluate(domain: &str, selectors: &[String], answers: &Answers) -> Step {
         );
         return Step::Done(report);
     }
-    let receives = check_mx(&mx, &mut report);
-    let silent = check_spf(domain, receives, &look, &mut report);
+    let mail = check_mx(&mx, &mut report);
+    let silent = check_spf(domain, mail, &look, &mut report);
     check_dmarc(domain, silent, &look, &mut report);
     check_dkim(domain, selectors, silent, &look, &mut report);
 
@@ -332,8 +335,20 @@ pub fn evaluate(domain: &str, selectors: &[String], answers: &Answers) -> Step {
 
 // ── MX ──────────────────────────────────────────────────────────────
 
-/// Whether the domain takes mail; `None` when it could not be verified.
-fn check_mx(mx: &Answer, report: &mut Report) -> Option<bool> {
+/// What the MX answer says about the domain's mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mx {
+    Hosts,
+    /// Says nothing about sending: an app can send as the domain through
+    /// a provider, and without MX even delivery falls back to the address
+    /// record (RFC 5321 section 5.1).
+    Missing,
+    /// Null MX (RFC 7505): the domain declares that it has no mail.
+    Null,
+    Unverified,
+}
+
+fn check_mx(mx: &Answer, report: &mut Report) -> Mx {
     match mx {
         Answer::Failed(why) => {
             report.add(
@@ -342,16 +357,16 @@ fn check_mx(mx: &Answer, report: &mut Report) -> Option<bool> {
                 format!("lookup failed: {why}"),
                 "cannot tell whether this domain takes mail",
             );
-            None
+            Mx::Unverified
         }
         Answer::NoData | Answer::NxDomain => {
             report.add(
                 "mx",
                 Status::Pass,
                 "no MX record",
-                "treated as a domain without mail",
+                "it may still send mail through a provider",
             );
-            Some(false)
+            Mx::Missing
         }
         Answer::Records(hosts) if hosts.iter().all(String::is_empty) => {
             report.add(
@@ -360,7 +375,7 @@ fn check_mx(mx: &Answer, report: &mut Report) -> Option<bool> {
                 "null MX (.)",
                 "the domain declares that it takes no mail",
             );
-            Some(false)
+            Mx::Null
         }
         Answer::Records(hosts) if hosts.iter().any(String::is_empty) => {
             report.add(
@@ -373,7 +388,7 @@ fn check_mx(mx: &Answer, report: &mut Report) -> Option<bool> {
                     .join(", "),
                 "a null MX must be the only MX record (RFC 7505)",
             );
-            Some(true)
+            Mx::Hosts
         }
         Answer::Records(hosts) => {
             report.add(
@@ -382,7 +397,7 @@ fn check_mx(mx: &Answer, report: &mut Report) -> Option<bool> {
                 hosts.join(", "),
                 "the domain takes mail",
             );
-            Some(true)
+            Mx::Hosts
         }
     }
 }
@@ -759,13 +774,8 @@ fn expand(spec: &str, domain: &str) -> Option<String> {
 
 /// Returns whether the domain is silent: it takes no mail and its SPF
 /// names no sender, so denying everything cannot break its mail.
-fn check_spf(
-    domain: &str,
-    receives: Option<bool>,
-    look: &Lookups<'_>,
-    report: &mut Report,
-) -> bool {
-    let no_mail = receives == Some(false);
+fn check_spf(domain: &str, mx: Mx, look: &Lookups<'_>, report: &mut Report) -> bool {
+    let no_mail = mx == Mx::Null;
     let deny_all = || {
         Some(Publish {
             name: domain.to_owned(),
@@ -809,6 +819,12 @@ fn check_spf(
                 finding.publish = deny_all();
             } else {
                 finding.detail += "; list your senders and end the record with -all or ~all";
+                if mx == Mx::Missing {
+                    let _ = write!(
+                        finding.detail,
+                        "; only if nothing ever sends as this domain, publish `{SPF_DENY_ALL}`"
+                    );
+                }
             }
             return no_mail;
         }
@@ -840,7 +856,10 @@ fn check_spf(
     };
     let mut walk = Walk::new(look);
     let terminal = walk.record(domain, &spf, true);
-    let silent = no_mail && !spf.names_senders();
+    // Without MX, `-all` and no senders is the domain's own word that it
+    // sends nothing.
+    let declared = no_mail || (mx == Mx::Missing && terminal == Terminal::All(Qualifier::Fail));
+    let silent = declared && !spf.names_senders();
 
     report_spf_record(record, &walk, report);
     let finding = report_spf_all(terminal, &walk, report);
@@ -856,7 +875,7 @@ fn check_spf(
         }
         let _ = write!(
             finding.detail,
-            "; the domain has no MX but SPF names senders: if it sends no mail, publish \
+            "; the domain has a null MX but SPF names senders: if it sends no mail, publish \
              `{SPF_DENY_ALL}` instead"
         );
     }
@@ -2097,34 +2116,53 @@ mod tests {
     // ── Domains without mail ──
 
     #[test]
-    fn a_domain_without_mail_is_told_what_to_publish_and_then_passes() {
-        for mx in [Answer::NoData, records(&[""])] {
-            let zone = Zone::bare().set(D, Kind::Mx, mx);
-            let before = zone.audit(&[]);
-            assert_eq!(
-                published(&before, "spf.record").as_deref(),
-                Some("example.com v=spf1 -all")
-            );
-            assert_eq!(
-                published(&before, "dmarc.record").as_deref(),
-                Some("_dmarc.example.com v=DMARC1; p=reject")
-            );
-            let mut fixed = zone;
-            for publish in before.findings.iter().filter_map(|f| f.publish.as_ref()) {
-                fixed = fixed.txt(&publish.name, &[&publish.value]);
-            }
-            let after = fixed.audit(&[]);
-            assert_eq!(
-                after.count(Status::Pass),
-                after.findings.len(),
-                "{after:#?}"
-            );
+    fn a_domain_that_declares_no_mail_is_told_what_to_publish_and_then_passes() {
+        let zone = Zone::bare().set(D, Kind::Mx, records(&[""]));
+        let before = zone.audit(&[]);
+        assert_eq!(
+            published(&before, "spf.record").as_deref(),
+            Some("example.com v=spf1 -all")
+        );
+        assert_eq!(
+            published(&before, "dmarc.record").as_deref(),
+            Some("_dmarc.example.com v=DMARC1; p=reject")
+        );
+        let mut fixed = zone;
+        for publish in before.findings.iter().filter_map(|f| f.publish.as_ref()) {
+            fixed = fixed.txt(&publish.name, &[&publish.value]);
         }
+        let after = fixed.audit(&[]);
+        assert_eq!(
+            after.count(Status::Pass),
+            after.findings.len(),
+            "{after:#?}"
+        );
+    }
+
+    /// An app that sends through a provider has a DKIM key and no MX.
+    /// Told to publish `p=reject` and `-all`, it could lose its mail.
+    #[test]
+    fn no_mx_is_not_taken_as_no_mail() {
+        let zone = Zone::bare().set(D, Kind::Mx, Answer::NoData);
+        let report = zone.audit(&[]);
+        for check in ["spf.record", "dmarc.record"] {
+            expect(&report, check, Status::Fail);
+            assert_eq!(published(&report, check), None, "{check}");
+        }
+        expect(&report, "dkim.search", Status::Unknown);
+
+        // `-all` with no senders is the domain's own word.
+        let report = zone.txt(D, &["v=spf1 -all"]).audit(&[]);
+        assert_eq!(
+            published(&report, "dmarc.record").as_deref(),
+            Some("_dmarc.example.com v=DMARC1; p=reject")
+        );
     }
 
     #[test]
     fn a_domain_without_mail_and_a_soft_policy() {
         let report = Zone::bare()
+            .set(D, Kind::Mx, records(&[""]))
             .txt(D, &["v=spf1 ~all"])
             .txt(
                 "_dmarc.example.com",
@@ -2147,7 +2185,7 @@ mod tests {
         let report = Zone::bare()
             .txt(D, &["v=spf1 ip4:192.0.2.1 -all"])
             .audit(&[]);
-        expect(&report, "spf.all", Status::Warn);
+        expect(&report, "spf.all", Status::Pass);
         assert!(
             report.findings.iter().all(|f| f.publish.is_none()),
             "{report:#?}"
@@ -2231,7 +2269,7 @@ mod tests {
         expect(&report, "dkim.mine", Status::Fail); // the caller said it exists
         let search = finding(&report, "dkim.search");
         assert_eq!(search.status, Status::Unknown);
-        assert!(search.observed.contains("mine, default"));
+        assert!(search.observed.contains("mine, clk"));
         assert!(
             search
                 .detail
