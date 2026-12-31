@@ -193,7 +193,7 @@ pub enum Profile {
 }
 
 /// What a list protects against. Declared in the config, never guessed
-/// from a URL; `log`, `stats` and `audit network` report by it.
+/// from a URL; `log`, `stats` and `explain` report by it.
 ///
 /// Variants are in attribution order: a name on a threat list and on an
 /// ad list counts as a threat.

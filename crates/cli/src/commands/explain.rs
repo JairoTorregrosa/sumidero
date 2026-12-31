@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::json;
+use sumidero_core::config::ListCategory;
 use sumidero_filter::Verdict;
 
 use super::{load_config, open_db};
@@ -60,8 +61,14 @@ pub fn run(config: &Path, json: bool, domain: &str) -> ExitCode {
         ),
     };
 
+    let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+    let signal = sumidero_core::signals::lookup(&normalized);
     let (verdict_str, rule, list, code) = match loaded.engine.verdict(domain) {
-        Verdict::NoMatch => ("no-match", None, None, ExitCode::SUCCESS),
+        // Same order as the daemon: the lists first, then the built-ins.
+        Verdict::NoMatch => match signal {
+            Some(s) => ("blocked", Some(s.rule()), None, ExitCode::from(3)),
+            None => ("no-match", None, None, ExitCode::SUCCESS),
+        },
         Verdict::Block { list, rule } => (
             "blocked",
             Some(rule.text.to_string()),
@@ -76,12 +83,17 @@ pub fn run(config: &Path, json: bool, domain: &str) -> ExitCode {
         ),
     };
     let list_name = list.map(|l| loaded.names[l].clone());
+    let category = match list {
+        Some(l) => loaded.reports[l].category,
+        None => rule.as_ref().map(|_| ListCategory::Bypass),
+    };
 
     let payload = json!({
         "domain": domain,
         "verdict": verdict_str,
         "rule": rule,
         "list": list_name,
+        "category": category,
         "lists_hash": loaded.hash,
         "daemon_lists_hash": daemon_hash,
         "hash_match": hash_match,
@@ -89,6 +101,7 @@ pub fn run(config: &Path, json: bool, domain: &str) -> ExitCode {
     });
     let mut human = match (&rule, &list_name) {
         (Some(rule), Some(list)) => format!("{domain}: {verdict_str} by `{rule}` (list {list})"),
+        (Some(rule), None) => format!("{domain}: {verdict_str} by `{rule}`"),
         _ => format!("{domain}: {verdict_str}"),
     };
     if let Some(w) = stale_warning {

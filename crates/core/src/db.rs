@@ -1230,6 +1230,75 @@ mod tests {
     }
 
     #[test]
+    fn v4_queries_survive_and_have_no_category() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.db");
+        {
+            let db = Db::open(&path).unwrap();
+            assert!(db.writer().log(LogEvent::Query(QueryRecord {
+                qname: "old.example.com".into(),
+                ..sample_query(1_700_000_000)
+            })));
+            db.flush();
+        }
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE queries DROP COLUMN category;
+             UPDATE meta SET value = '4' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Db::open(&path).unwrap();
+        let rows = db.recent_queries(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].qname, "old.example.com");
+        assert_eq!(rows[0].category, None);
+    }
+
+    #[test]
+    fn stats_flag_threats_before_bypass_and_ignore_ads() {
+        let dir = TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("test.db")).unwrap();
+        for (ts, qname, client, category) in [
+            (10, "ad.test", "192.168.1.1", ListCategory::Ads),
+            (11, "doh.test", "192.168.1.1", ListCategory::Bypass),
+            (12, "doh.test", "192.168.1.1", ListCategory::Bypass),
+            (13, "first.test", "192.168.1.2", ListCategory::Threats),
+            (14, "latest.test", "192.168.1.2", ListCategory::Threats),
+        ] {
+            assert!(db.writer().log(LogEvent::Query(QueryRecord {
+                verdict: VerdictKind::Blocked,
+                category: Some(category),
+                qname: qname.into(),
+                client: client.parse().unwrap(),
+                ..sample_query(ts)
+            })));
+        }
+        db.flush();
+        let flagged = db.stats(0).unwrap().flagged_devices;
+        assert_eq!(
+            flagged,
+            [
+                FlaggedDevice {
+                    client: "192.168.1.2".into(),
+                    category: ListCategory::Threats,
+                    queries: 2,
+                    last_qname: "latest.test".into(),
+                    last_ts: 14,
+                },
+                FlaggedDevice {
+                    client: "192.168.1.1".into(),
+                    category: ListCategory::Bypass,
+                    queries: 2,
+                    last_qname: "doh.test".into(),
+                    last_ts: 12,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn v1_database_migrates_to_current_schema() {
         // A database written before daemon_stats gained its per-sample
         // drop column must open, not fail — the shadow deployment has

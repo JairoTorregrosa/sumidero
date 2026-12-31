@@ -10,6 +10,7 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
 use ipnet::IpNet;
 use sumidero_core::cache::Cache;
+use sumidero_core::config::ListCategory;
 use sumidero_core::db::Db;
 use sumidero_core::safesearch::SafeSearch;
 use sumidero_core::server::{Pipeline, client_allowed, synth_block_response};
@@ -182,6 +183,51 @@ async fn blocked_domain_gets_nxdomain_case_insensitive() {
         assert_eq!(resp.authorities[0].data.record_type(), RecordType::SOA);
     }
     assert!(!f.up.names().iter().any(|n| n.ends_with("blocked.test")));
+}
+
+#[tokio::test]
+async fn bypass_signals_are_answered_here_and_logged() {
+    let f = fixture("").await;
+    for (name, rcode) in [
+        ("_dns.resolver.arpa.", ResponseCode::NoError),
+        ("Mask.iCloud.com.", ResponseCode::NXDomain),
+        ("mask-h2.icloud.com.", ResponseCode::NXDomain),
+        ("use-application-dns.net.", ResponseCode::NXDomain),
+    ] {
+        let resp = f
+            .pipeline
+            .handle_at(&query(name, RecordType::A), CLIENT, Instant::now())
+            .await;
+        assert_eq!(resp.metadata.response_code, rcode, "{name}");
+        assert_eq!(resp.answers.len(), 0, "{name}");
+        assert_eq!(resp.authorities[0].data.record_type(), RecordType::SOA);
+    }
+    assert_eq!(f.up.queries(), 0);
+
+    f.db.flush();
+    let stats = f.db.stats(0).unwrap();
+    assert_eq!(
+        stats.blocked_by_category,
+        [(Some(ListCategory::Bypass), 4)],
+        "each one counts as a blocked bypass"
+    );
+    assert_eq!(stats.flagged_devices[0].client, CLIENT.to_string());
+    assert_eq!(stats.flagged_devices[0].queries, 4);
+}
+
+#[tokio::test]
+async fn an_exception_turns_a_bypass_signal_off() {
+    let f = fixture("@@||mask.icloud.com^").await;
+    let resp = f
+        .pipeline
+        .handle_at(
+            &query("mask.icloud.com.", RecordType::A),
+            CLIENT,
+            Instant::now(),
+        )
+        .await;
+    assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(f.up.asked("mask.icloud.com"), 1);
 }
 
 #[tokio::test]

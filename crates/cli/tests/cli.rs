@@ -110,19 +110,22 @@ path = {db_path:?}
             ("ok.test", VerdictKind::Allowed, ResponseSource::Upstream, 0),
             ("ok.test", VerdictKind::Allowed, ResponseSource::Cache, 0),
         ] {
-            assert!(w.log(LogEvent::Query(QueryRecord {
-                ts: now,
-                client: "192.168.1.10".parse().unwrap(),
-                qname: qname.into(),
-                qtype: 1,
-                verdict,
-                rule: matches!(verdict, VerdictKind::Blocked).then(|| "||blocked.test^".into()),
-                list: matches!(verdict, VerdictKind::Blocked).then_some(0),
-                category: None,
-                source,
-                rcode,
-                duration_us: 250,
-            })));
+            assert!(
+                w.log(LogEvent::Query(QueryRecord {
+                    ts: now,
+                    client: "192.168.1.10".parse().unwrap(),
+                    qname: qname.into(),
+                    qtype: 1,
+                    verdict,
+                    rule: matches!(verdict, VerdictKind::Blocked).then(|| "||blocked.test^".into()),
+                    list: matches!(verdict, VerdictKind::Blocked).then_some(0),
+                    category: matches!(verdict, VerdictKind::Blocked)
+                        .then_some(sumidero_core::config::ListCategory::Threats),
+                    source,
+                    rcode,
+                    duration_us: 250,
+                }))
+            );
         }
         db.flush();
         db.write_heartbeat(&Heartbeat {
@@ -204,6 +207,18 @@ fn explain_blocked_exit_three_with_rule() {
     assert_eq!(v["list"], "local");
     assert_eq!(v["hash_match"], false, "fixture heartbeat has fake hash");
     assert!(v["warning"].as_str().unwrap().contains("differs"));
+}
+
+#[test]
+fn explain_names_the_built_in_signals() {
+    let env = Env::new();
+    let out = env.run(&["--json", "explain", "Mask.iCloud.com."]);
+    assert_eq!(out.status.code(), Some(3));
+    let v = json_of(&out);
+    assert_eq!(v["verdict"], "blocked");
+    assert_eq!(v["rule"], "built-in: iCloud Private Relay");
+    assert_eq!(v["list"], Value::Null);
+    assert_eq!(v["category"], "bypass");
 }
 
 #[test]
@@ -501,6 +516,12 @@ fn stats_aggregates_seeded_rows() {
     assert_eq!(out.status.code(), Some(0));
     let v = json_of(&out);
     assert_envelope(&v, "stats");
+    assert_eq!(
+        v["blocked_by_category"],
+        serde_json::json!([{ "category": "threats", "count": 1 }])
+    );
+    assert_eq!(v["flagged_devices"][0]["client"], "192.168.1.10");
+    assert_eq!(v["flagged_devices"][0]["last_qname"], "blocked.test");
     assert_eq!(v["total"], 3);
     assert_eq!(v["blocked"], 1);
     assert_eq!(v["cache_hits"], 1);

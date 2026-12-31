@@ -26,6 +26,12 @@ SQLite log. No web UI.
   synthetic SOA, so clients cache the negative answer. CNAME chains are
   checked too, so a tracker cloaked behind a first-party alias, or a
   neutral name chained to a blocked host, is blocked.
+- **Threats first**: every profile pairs an ad list with a malware and
+  phishing list. `stats` separates blocked threats from ads and names the
+  device that asked.
+- **No quiet way around it**: encrypted resolver discovery, iCloud
+  Private Relay and Firefox's automatic DoH are told no, the way their
+  vendors document.
 - **Lists that cannot be starved**: downloaded over HTTPS with the list
   host resolved through the encrypted upstreams (never the host
   resolver), validated before they replace the last good copy, refreshed
