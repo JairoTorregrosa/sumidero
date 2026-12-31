@@ -139,29 +139,22 @@ async fn a_failed_lookup_is_unknown_not_missing() {
     }
 }
 
-/// Every record includes 40 more: followed freely, 1,600 queries by the
-/// second level.
+/// A chain of includes, each with many `a:` terms: every step reveals
+/// names not asked yet, about 2,500 in all.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_hostile_spf_tree_does_not_multiply_queries() {
+async fn a_hostile_spf_chain_does_not_multiply_queries() {
     let w = World::new().await;
-    let includes = |prefix: &str| {
-        let list: Vec<String> = (0..40)
-            .map(|i| format!("include:{prefix}{i}.example.net"))
-            .collect();
-        format!("v=spf1 {} -all", list.join(" "))
-    };
-    w.upstream.add_mx("example.com", &["mx.example.com."]);
-    w.upstream.add_txt("example.com", &[&includes("a")]);
-    for i in 0..40 {
-        let name = format!("a{i}.example.net");
-        w.upstream.add_txt(&name, &[&includes(&format!("b{i}-"))]);
-        for j in 0..40 {
-            let name = format!("b{i}-{j}.example.net");
-            w.upstream
-                .add_txt(&name, &[&includes(&format!("c{i}-{j}-"))]);
-        }
+    w.upstream.add_mx("n0.example.com", &["mx.example.com."]);
+    for n in 0..60 {
+        let hosts: Vec<String> = (0..50).map(|i| format!("a:h{n}-{i}.example.net")).collect();
+        let record = format!(
+            "v=spf1 include:n{}.example.com {} -all",
+            n + 1,
+            hosts.join(" ")
+        );
+        w.upstream.add_txt(&format!("n{n}.example.com"), &[&record]);
     }
-    let (code, v) = w.json(&["example.com"]).await;
+    let (code, v) = w.json(&["n0.example.com"]).await;
     assert_eq!(code, Some(9), "{v:#}");
     assert_eq!(finding(&v, "spf.lookups")["status"], "fail");
     let asked = w.upstream.queries();
