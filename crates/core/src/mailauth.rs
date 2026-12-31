@@ -664,7 +664,17 @@ impl<'a> Walk<'a> {
                     }
                 }
                 Mechanism::A(spec) => self.address(domain, spec.as_deref(), "a", true),
-                Mechanism::Exists(spec) => self.address(domain, Some(spec), "exists", false),
+                Mechanism::Exists(spec) => {
+                    self.address(domain, Some(spec), "exists", false);
+                    // A name that does not depend on the sender matches
+                    // for all of them.
+                    if grants
+                        && let Some(target) = expand(spec, domain)
+                        && matches!(self.look.get(&target, Kind::A), Answer::Records(_))
+                    {
+                        self.open.push(format!("`exists:{target}` in {domain}"));
+                    }
+                }
                 Mechanism::Mx(spec) => self.mx(domain, spec.as_deref()),
                 Mechanism::Ptr => self.ptr = true,
                 Mechanism::Ip(text, 0) if grants => {
@@ -1970,6 +1980,21 @@ mod tests {
         expect(&audit(1, &timeout()), "spf.void_lookups", Status::Unknown);
         let both = audit(3, &records(&["2001:db8::1"]));
         expect(&both, "spf.void_lookups", Status::Pass);
+    }
+
+    #[test]
+    fn spf_exists_with_a_fixed_name_lets_everyone_in() {
+        let audit = |spf: &str| {
+            Zone::mail(spf)
+                .set("on.example.net", Kind::A, records(&["127.0.0.2"]))
+                .audit(&[])
+        };
+        let open = audit("v=spf1 exists:on.example.net -all");
+        expect(&open, "spf.all", Status::Fail);
+        let denied = audit("v=spf1 -exists:on.example.net -all");
+        expect(&denied, "spf.all", Status::Pass);
+        let per_sender = audit("v=spf1 exists:%{i}.example.net -all");
+        expect(&per_sender, "spf.all", Status::Pass);
     }
 
     #[test]
