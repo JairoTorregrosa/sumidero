@@ -26,6 +26,12 @@ SQLite log. No web UI.
   synthetic SOA, so clients cache the negative answer. CNAME chains are
   checked too, so a tracker cloaked behind a first-party alias, or a
   neutral name chained to a blocked host, is blocked.
+- **Threats first**: every profile pairs an ad list with a malware and
+  phishing list. `stats` separates blocked threats from ads and names the
+  device that asked.
+- **No quiet way around it**: encrypted resolver discovery, iCloud
+  Private Relay and Firefox's automatic DoH are told no, the way their
+  vendors document.
 - **Lists that cannot be starved**: downloaded over HTTPS with the list
   host resolved through the encrypted upstreams (never the host
   resolver), validated before they replace the last good copy, refreshed
@@ -135,6 +141,7 @@ sumidero status    # health, lists in force, degraded reasons with next steps; e
 sumidero log       # recent queries: who asked what, verdict, source, rcode
 sumidero stats     # aggregates over a window
 sumidero explain   # why a domain is (not) blocked, and by which rule
+sumidero audit mail example.com   # SPF, DMARC and DKIM a domain publishes; exit 9 if a check fails
 sumidero check     # validate config + lists without touching the daemon
 sumidero reload    # SIGHUP the daemon and wait for its outcome
 sumidero shadow    # divergence report against a reference resolver

@@ -4,6 +4,8 @@
 //! 1. Client allowlist — non-allowed source IP gets REFUSED.
 //! 2. `ANY` queries get REFUSED (settled).
 //! 3. Filter verdict — blocked names get NXDOMAIN + synthetic SOA.
+//!    Names that ask "may I resolve elsewhere?" ([`crate::signals`]) are
+//!    answered locally unless a list excepts them.
 //! 4. Safe-search rewrite — answered as CNAME to the enforced endpoint
 //!    plus the endpoint's records resolved through cache/upstream.
 //! 5. Cache — fresh hit answers immediately; stale hit answers and
@@ -27,8 +29,10 @@ use ipnet::IpNet;
 use sumidero_filter::{Engine, Verdict};
 
 use crate::cache::{Cache, CacheKey, Lookup};
+use crate::config::ListCategory;
 use crate::db::{DbWriter, LogEvent, QueryRecord, ResponseSource, VerdictKind};
 use crate::safesearch::SafeSearch;
+use crate::signals::Reply;
 
 /// Hard cap on queries being handled at once; excess load is shed with
 /// an immediate SERVFAIL (never a silently dropped query). Sized far
@@ -138,6 +142,15 @@ pub fn synth_block_response(request: &Message) -> Message {
     resp
 }
 
+/// The local answer to a [`crate::signals`] name.
+fn synth_signal_response(request: &Message, reply: Reply) -> Message {
+    let mut resp = synth_block_response(request);
+    if reply == Reply::NoData {
+        resp.metadata.response_code = ResponseCode::NoError;
+    }
+    resp
+}
+
 /// REFUSED, copying the request id/question.
 #[must_use]
 pub fn synth_refused(request: &Message) -> Message {
@@ -193,8 +206,16 @@ impl Drop for RemoveFromSetOnDrop {
 #[derive(Clone)]
 pub struct Policy {
     pub engine: Arc<Engine>,
+    /// Category of each engine list, by list index.
+    pub categories: Arc<[Option<ListCategory>]>,
     pub safesearch: Arc<SafeSearch>,
     pub allow: Arc<[IpNet]>,
+}
+
+impl Policy {
+    fn category(&self, list: usize) -> Option<ListCategory> {
+        self.categories.get(list).copied().flatten()
+    }
 }
 
 /// The assembled request pipeline, generic over the upstream (the pool
@@ -235,6 +256,7 @@ impl<U: Upstream> Pipeline<U> {
         Self::from_policy(
             Policy {
                 engine: Arc::new(engine),
+                categories: Arc::default(),
                 safesearch: Arc::new(safesearch),
                 allow: allow.into(),
             },
@@ -291,9 +313,10 @@ impl<U: Upstream> Pipeline<U> {
 
     /// Keep the engine, replace the allowlist and safe-search table.
     pub fn swap_policy(&self, safesearch: SafeSearch, allow: Vec<IpNet>) {
-        let engine = Arc::clone(&self.policy.load().engine);
+        let current = self.policy.load_full();
         self.install(Policy {
-            engine,
+            engine: Arc::clone(&current.engine),
+            categories: Arc::clone(&current.categories),
             safesearch: Arc::new(safesearch),
             allow: allow.into(),
         });
@@ -305,11 +328,13 @@ impl<U: Upstream> Pipeline<U> {
         self.in_flight.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Keep the allowlist and safe search, replace the engine.
+    /// Keep the allowlist and safe search, replace the engine (its lists
+    /// carry no category).
     pub fn swap_engine(&self, engine: Engine) {
         let current = self.policy.load_full();
         self.install(Policy {
             engine: Arc::new(engine),
+            categories: Arc::default(),
             safesearch: Arc::clone(&current.safesearch),
             allow: Arc::clone(&current.allow),
         });
@@ -384,6 +409,7 @@ impl<U: Upstream> Pipeline<U> {
                 log.verdict = VerdictKind::Blocked;
                 log.rule = Some(rule.text.to_string());
                 log.list = Some(list);
+                log.category = policy.category(list);
                 let resp = synth_block_response(request);
                 self.finish(&mut log, &resp, started);
                 self.shadow_tap(request, &resp, true, &qname, qtype);
@@ -394,7 +420,17 @@ impl<U: Upstream> Pipeline<U> {
                 log.rule = Some(rule.text.to_string());
                 log.list = Some(list);
             }
-            Verdict::NoMatch => {}
+            Verdict::NoMatch => {
+                if let Some(signal) = crate::signals::lookup(&qname) {
+                    log.verdict = VerdictKind::Blocked;
+                    log.rule = Some(signal.rule());
+                    log.category = Some(ListCategory::Bypass);
+                    let resp = synth_signal_response(request, signal.reply);
+                    self.finish(&mut log, &resp, started);
+                    self.shadow_tap(request, &resp, true, &qname, qtype);
+                    return resp;
+                }
+            }
         }
 
         // Safe-search rewrite.
@@ -422,6 +458,7 @@ impl<U: Upstream> Pipeline<U> {
             log.verdict = VerdictKind::Blocked;
             log.rule = Some(format!("{rule} (CNAME target {target})"));
             log.list = Some(list);
+            log.category = policy.category(list);
             let resp = synth_block_response(request);
             self.finish(&mut log, &resp, started);
             self.shadow_tap(request, &resp, true, &qname, qtype);
@@ -698,6 +735,7 @@ fn new_log(
         verdict: VerdictKind::Allowed,
         rule: None,
         list: None,
+        category: None,
         source,
         rcode: 0,
         duration_us: 0,

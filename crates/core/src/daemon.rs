@@ -209,6 +209,7 @@ async fn build_policy(
     Ok((
         Policy {
             engine: Arc::new(engine),
+            categories: loaded.reports.iter().map(|r| r.category).collect(),
             safesearch: Arc::new(safesearch),
             allow: config.server.allow.clone().into(),
         },
@@ -576,6 +577,7 @@ mod tests {
         let now = 1_000_000;
         let list = ListReport {
             name: "nsfw".into(),
+            category: None,
             origin: lists::ListOrigin::Downloaded,
             rules: 10,
             issues: 0,
@@ -593,6 +595,7 @@ mod tests {
         let now = 10_000_000;
         let list = ListReport {
             name: "oisd-nsfw".into(),
+            category: None,
             origin: lists::ListOrigin::StoredAfterFetchFailure {
                 reason: "dns error: 0.0.0.0".into(),
             },

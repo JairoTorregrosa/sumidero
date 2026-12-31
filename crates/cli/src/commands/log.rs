@@ -42,6 +42,7 @@ pub fn run(config: &Path, json: bool, limit: u32) -> ExitCode {
                 "verdict": verdict_str(r.verdict),
                 "rule": r.rule,
                 "list": r.list,
+                "category": r.category,
                 "source": source_str(r.source),
                 "rcode": r.rcode,
                 "duration_us": r.duration_us,
@@ -52,11 +53,14 @@ pub fn run(config: &Path, json: bool, limit: u32) -> ExitCode {
         .iter()
         .map(|r| {
             format!(
-                "{} {} {} {} ({}, rcode {})",
+                "{} {} {} {}{} ({}, rcode {})",
                 r.ts,
                 r.client,
                 r.qname,
                 verdict_str(r.verdict),
+                r.category
+                    .map(|c| format!(" [{}]", c.as_str()))
+                    .unwrap_or_default(),
                 source_str(r.source),
                 r.rcode
             )

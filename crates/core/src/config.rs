@@ -192,6 +192,36 @@ pub enum Profile {
     Strict,
 }
 
+/// What a list protects against. Declared in the config, never guessed
+/// from a URL; `log`, `stats` and `explain` report by it.
+///
+/// Variants are in attribution order: a name on a threat list and on an
+/// ad list counts as a threat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListCategory {
+    /// Malware, phishing, command and control.
+    Threats,
+    /// Encrypted resolvers and proxies that step around this filter.
+    Bypass,
+    /// Adult content.
+    Adult,
+    /// Ads and trackers.
+    Ads,
+}
+
+impl ListCategory {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Threats => "threats",
+            Self::Bypass => "bypass",
+            Self::Adult => "adult",
+            Self::Ads => "ads",
+        }
+    }
+}
+
 /// One blocklist: a stable name plus where it comes from.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -203,6 +233,8 @@ pub struct ListSource {
     /// Local file path (absolute); used instead of / as seed for `url`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<ListCategory>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -266,8 +298,10 @@ impl Config {
     }
 
     /// The effective list set: profile expansion with `lists` overrides
-    /// applied (same `name` replaces the profile entry). Order is stable:
-    /// profile lists first (profile order), then extras (config order).
+    /// applied (same `name` replaces the profile entry). Ordered by
+    /// category, lists without one last: the engine attributes a name to
+    /// the first list that blocks it. Within a category, profile lists
+    /// come first (profile order), then extras (config order).
     #[must_use]
     pub fn effective_lists(&self) -> Vec<ListSource> {
         let mut result: Vec<ListSource> =
@@ -280,6 +314,7 @@ impl Config {
                 result.push(extra.clone());
             }
         }
+        result.sort_by_key(|l| (l.category.is_none(), l.category));
         result
     }
 
@@ -429,44 +464,38 @@ impl Config {
 }
 
 impl Profile {
-    /// The named lists this profile expands to (hagezi tiers).
+    /// The named lists this profile expands to (hagezi tiers). Every
+    /// profile carries a threat list sized to it: ad blocking alone does
+    /// not stop malware or phishing.
     #[must_use]
     pub fn lists(self) -> Vec<ListSource> {
+        use ListCategory::{Ads, Bypass, Threats};
         match self {
-            Self::Minimal => vec![hagezi_light()],
-            Self::Balanced => vec![hagezi_pro()],
-            Self::Strict => vec![hagezi_pro(), hagezi_tif()],
+            Self::Minimal => vec![
+                hagezi("hagezi-tif-mini", "tif.mini", Threats),
+                hagezi("hagezi-light", "light", Ads),
+            ],
+            Self::Balanced => vec![
+                hagezi("hagezi-tif-medium", "tif.medium", Threats),
+                hagezi("hagezi-pro", "pro", Ads),
+            ],
+            Self::Strict => vec![
+                hagezi("hagezi-tif", "tif", Threats),
+                hagezi("hagezi-doh", "doh", Bypass),
+                hagezi("hagezi-pro", "pro", Ads),
+            ],
         }
     }
 }
 
-fn hagezi_light() -> ListSource {
+fn hagezi(name: &str, file: &str, category: ListCategory) -> ListSource {
     ListSource {
-        name: "hagezi-light".into(),
-        url: Some(
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt".into(),
-        ),
+        name: name.into(),
+        url: Some(format!(
+            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/{file}.txt"
+        )),
         path: None,
-    }
-}
-
-fn hagezi_pro() -> ListSource {
-    ListSource {
-        name: "hagezi-pro".into(),
-        url: Some(
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt".into(),
-        ),
-        path: None,
-    }
-}
-
-fn hagezi_tif() -> ListSource {
-    ListSource {
-        name: "hagezi-tif".into(),
-        url: Some(
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/tif.txt".into(),
-        ),
-        path: None,
+        category: Some(category),
     }
 }
 
@@ -494,20 +523,24 @@ allow = ["192.168.0.0/16", "127.0.0.0/8", "::1/128"]
 
 [filtering]
 # Base profile: minimal, balanced, or strict.
-# Each profile expands to a curated set of blocklists (hagezi tiers).
+# Each profile is an ad list plus a threat list of matching size (hagezi
+# tiers); strict also blocks the encrypted resolvers that bypass this one.
 profile = "{profile_name}"
 # Additional or overriding lists:
 # [[filtering.lists]]
 # name = "my-custom-list"
 # url = "https://example.com/list.txt"
+# category = "ads"  # or "threats", "bypass", "adult"
 # Directory for downloaded list copies (must be absolute).
 list_dir = "/var/lib/sumidero/lists"
 
 [upstreams]
-# DoH / DoQ upstream resolvers, queried in parallel.
+# DoH / DoQ upstream resolvers, queried in parallel; the first answer
+# wins. Both of these refuse malicious names. Adding one that does not
+# (Google, for example) undoes that whenever it answers first.
 servers = [
-  "https://dns.cloudflare.com/dns-query",
-  "https://dns.google/dns-query",
+  "https://dns.quad9.net/dns-query",
+  "https://security.cloudflare-dns.com/dns-query",
 ]
 # Plain IPs for bootstrapping upstream hostname resolution.
 bootstrap = ["1.1.1.1", "9.9.9.9"]
@@ -757,69 +790,68 @@ path = "/var/lib/sumidero/sumidero.sqlite"
         Config::from_toml(&toml, &origin()).unwrap();
     }
 
-    #[test]
-    fn profile_minimal_lists() {
-        let lists = Profile::Minimal.lists();
-        assert_eq!(lists.len(), 1);
-        assert_eq!(lists[0].name, "hagezi-light");
+    fn names(lists: &[ListSource]) -> Vec<&str> {
+        lists.iter().map(|l| l.name.as_str()).collect()
     }
 
     #[test]
-    fn profile_balanced_lists() {
-        let lists = Profile::Balanced.lists();
-        assert_eq!(lists.len(), 1);
-        assert_eq!(lists[0].name, "hagezi-pro");
+    fn every_profile_blocks_threats_and_ads() {
+        for (profile, expected) in [
+            (Profile::Minimal, &["hagezi-tif-mini", "hagezi-light"][..]),
+            (Profile::Balanced, &["hagezi-tif-medium", "hagezi-pro"]),
+            (Profile::Strict, &["hagezi-tif", "hagezi-doh", "hagezi-pro"]),
+        ] {
+            let lists = profile.lists();
+            assert_eq!(names(&lists), expected);
+            assert_eq!(lists[0].category, Some(ListCategory::Threats));
+        }
     }
 
     #[test]
-    fn profile_strict_lists() {
-        let lists = Profile::Strict.lists();
-        assert_eq!(lists.len(), 2);
-        assert_eq!(lists[0].name, "hagezi-pro");
-        assert_eq!(lists[1].name, "hagezi-tif");
-    }
-
-    #[test]
-    fn effective_lists_profile_only() {
-        let cfg = Config::from_toml(&valid_toml(), &origin()).unwrap();
-        let effective = cfg.effective_lists();
-        assert_eq!(effective.len(), 1);
-        assert_eq!(effective[0].name, "hagezi-pro");
-    }
-
-    #[test]
-    fn effective_lists_override_replaces_in_place() {
-        // strict has [hagezi-pro, hagezi-tif]; override hagezi-pro url
+    fn effective_lists_override_replaces_and_takes_its_category() {
         let toml = valid_toml().replace("profile = \"balanced\"", "profile = \"strict\"")
             + r#"
 [[filtering.lists]]
 name = "hagezi-pro"
 url = "https://example.com/custom-pro.txt"
+category = "ads"
 "#;
         let cfg = Config::from_toml(&toml, &origin()).unwrap();
         let effective = cfg.effective_lists();
-        assert_eq!(effective.len(), 2);
-        assert_eq!(effective[0].name, "hagezi-pro");
         assert_eq!(
-            effective[0].url.as_deref(),
+            names(&effective),
+            ["hagezi-tif", "hagezi-doh", "hagezi-pro"]
+        );
+        assert_eq!(
+            effective[2].url.as_deref(),
             Some("https://example.com/custom-pro.txt")
         );
-        assert_eq!(effective[1].name, "hagezi-tif");
     }
 
     #[test]
-    fn effective_lists_extras_appended() {
+    fn effective_lists_go_by_category_and_uncategorized_last() {
         let toml = valid_toml()
             + r#"
 [[filtering.lists]]
-name = "my-extra"
-url = "https://example.com/extra.txt"
+name = "mine"
+url = "https://example.com/mine.txt"
+[[filtering.lists]]
+name = "more-threats"
+url = "https://example.com/threats.txt"
+category = "threats"
 "#;
         let cfg = Config::from_toml(&toml, &origin()).unwrap();
-        let effective = cfg.effective_lists();
-        assert_eq!(effective.len(), 2);
-        assert_eq!(effective[0].name, "hagezi-pro");
-        assert_eq!(effective[1].name, "my-extra");
+        assert_eq!(
+            names(&cfg.effective_lists()),
+            ["hagezi-tif-medium", "more-threats", "hagezi-pro", "mine"]
+        );
+    }
+
+    #[test]
+    fn unknown_category_is_an_error() {
+        let toml = valid_toml()
+            + "\n[[filtering.lists]]\nname = \"x\"\nurl = \"https://example.com/x\"\ncategory = \"malware\"\n";
+        assert!(Config::from_toml(&toml, &origin()).is_err());
     }
 
     #[test]

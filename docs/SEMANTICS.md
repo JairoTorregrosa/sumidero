@@ -33,7 +33,21 @@ against every list at once:
   300) in the authority section, so clients cache the negative answer.
   Verdict `blocked`; the log names the rule text and the list index.
   The query never leaves the house.
-- **No match**: continue.
+- **No match**: the names below are answered here; any other continues.
+
+Some names are not hosts: a browser or an operating system asks for them
+to decide whether it may resolve somewhere else. Forwarding them lets an
+upstream answer for this network, so they never leave the house. Verdict
+`blocked`, category `bypass`, rule `built-in: …`.
+
+| name | answer | what it stops |
+|---|---|---|
+| `resolver.arpa` and below | no data | encrypted resolver discovery (RFC 9462) |
+| `mask.icloud.com`, `mask-h2.icloud.com` | `NXDOMAIN` | iCloud Private Relay; the device tells its user |
+| `use-application-dns.net` | `NXDOMAIN` | Firefox's automatic DNS over HTTPS |
+
+An exception (`@@||mask.icloud.com^`) turns one off. An app with its own
+resolver address built in does not ask, and this does not stop it.
 
 Rule forms (ABP-DNS subset plus hosts files):
 
@@ -135,4 +149,9 @@ cloaking and neutral aliases of blocked hosts.
   `stored_after_fetch_failure`, `seed_after_fetch_failure`, `local_file`,
   `stored_offline`, `seed_offline`, and how long ago its content was
   last confirmed.
+- A list may declare a `category`: `threats`, `bypass`, `adult` or `ads`.
+  When several lists block a name, the log names the first in that order;
+  lists without a category go last. `stats` counts blocks by category and
+  names every device that asked for a threat or a bypass. Rows logged
+  before the category existed have none.
 - `path`-only lists (user rules) are re-read on every load.

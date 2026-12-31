@@ -1,5 +1,6 @@
 //! One module per subcommand, plus shared plumbing.
 
+pub mod audit_mail;
 pub mod check;
 pub mod explain;
 pub mod init;

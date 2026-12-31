@@ -61,6 +61,7 @@ async fn fetcher_trusting(pki: &Pki, upstream: &DnsUpstream, trust: bool) -> Fet
 
 fn src(name: &str, url: Option<String>, path: Option<&Path>) -> ListSource {
     ListSource {
+        category: None,
         name: name.into(),
         url,
         path: path.map(Path::to_path_buf),

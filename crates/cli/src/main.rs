@@ -16,6 +16,10 @@
 //! | 6 | refusing to overwrite an existing file (`init`, `migrate`) |
 //! | 7 | `status`: daemon running but degraded (`degraded_reasons` says why) |
 //! | 8 | `reload`: signalled, but the daemon reported no outcome within `--wait-secs` |
+//! | 9 | `audit`: at least one check failed |
+//! | 10 | `audit`: nothing failed, but at least one check could not be verified (`unknown`) |
+//!
+//! `audit` exits 0 with warnings; the `summary` object counts them.
 
 mod commands;
 mod output;
@@ -60,6 +64,18 @@ enum ShadowCommand {
 }
 
 #[derive(Subcommand)]
+enum AuditCommand {
+    /// Check the SPF, DMARC and DKIM records a domain publishes.
+    Mail {
+        /// Domain to audit.
+        domain: String,
+        /// DKIM selector to check besides the common ones (repeatable).
+        #[arg(long = "selector", value_name = "NAME")]
+        selectors: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Run the DNS daemon (foreground).
     Serve {
@@ -87,6 +103,9 @@ enum Command {
         /// Domain name to evaluate.
         domain: String,
     },
+    /// Read-only security checks.
+    #[command(subcommand)]
+    Audit(AuditCommand),
     /// Validate the config file and the loadability of its blocklists.
     Check,
     /// Validate config, signal the running daemon to reload (SIGHUP) and
@@ -154,6 +173,9 @@ fn main() -> ExitCode {
         Command::Log { limit } => commands::log::run(&config, json, limit),
         Command::Stats { hours } => commands::stats::run(&config, json, hours),
         Command::Explain { domain } => commands::explain::run(&config, json, &domain),
+        Command::Audit(AuditCommand::Mail { domain, selectors }) => {
+            commands::audit_mail::run(&config, json, &domain, &selectors)
+        }
         Command::Check => commands::check::run(&config, json),
         Command::Reload { wait_secs } => commands::reload::run(&config, json, wait_secs),
         Command::Init {

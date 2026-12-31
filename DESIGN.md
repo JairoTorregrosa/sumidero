@@ -68,7 +68,7 @@ Single repo, four crates, one shipped binary.
   - Shadow mode: also forward each query to a reference resolver, compare
     verdict + rcode class, record divergences.
 - **`crates/cli`** — binary `sumidero`: `serve`, `status`, `log`, `stats`,
-  `explain`, `check`, `reload` (SIGHUP, then wait for the daemon's
+  `explain`, `audit mail`, `check`, `reload` (SIGHUP, then wait for the daemon's
   outcome), `init --profile`, `migrate`, `shadow report`.
 - **`crates/testkit`** — test support only: real local DoH/DoQ/UDP
   upstreams (hickory-server), an HTTPS list host and a throwaway CA. Tests
