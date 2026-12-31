@@ -27,13 +27,19 @@ own (`/proc/<pid>/stat`).
 
 ## Filter engine
 
-| | |
-|---|---:|
-| rules | 2,993,064 |
-| build | 3.39 s |
-| engine heap | 108 MB |
-| verdict, allowed name | 2.0 µs |
-| verdict, blocked name | 3.5 µs |
+Measured 2026-12-30 on the reference host with 3,089,099 rules, best of
+three interleaved runs. Before: 33f5469 (binary search, wildcards by
+suffix). After: a hash lookup per label, wildcards by their first bytes.
+
+| | before | after |
+|---|---:|---:|
+| verdict, allowed name | 1.52 µs | 0.36 µs |
+| verdict, blocked name | 3.20 µs | 1.44 µs |
+| build | 3.34 s | 3.43 s |
+| engine heap | 110 MB | 127 MB |
+
+A verdict is a small part of an answer: a cache hit costs the daemon
+about 57 µs of CPU, and a miss waits for an upstream.
 
 ## Daemon: before and after the 2026-10 work
 

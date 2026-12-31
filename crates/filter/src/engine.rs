@@ -3,23 +3,24 @@
 //! Layout, chosen for millions of rules on a small shared-memory host:
 //!
 //! - **Key indexes** (exact and subtree): structure-of-arrays over one
-//!   byte arena, sorted by key and deduplicated, so a domain that several
+//!   byte arena, deduplicated, so a domain that several
 //!   lists block is stored once. Subtree keys are reversed labels
 //!   (`doubleclick.net` → `net.doubleclick`); a query probes each of its
-//!   reversed label-boundary prefixes with a binary search.
+//!   reversed label-boundary prefixes with a hash lookup.
 //! - **Rule store**: per rule only list, line, flags and a text span.
 //!   Canonical rule texts (`||d^`, `@@||d^`, `d`, `@@d`, `0.0.0.0 d`) are
 //!   not stored: they are rebuilt from the key on the (rare) match that
 //!   needs them. Only non-canonical texts live in the verbatim arena.
-//! - **Wildcards**: indexed by the complete labels after their last `*`
-//!   (`ads.*.example.com` → `example.com`). A wildcard can only match a
-//!   name that ends with that suffix at a label boundary, so a query
-//!   checks only the buckets of its own label suffixes plus the few
-//!   wildcards that end in `*`. Before this, every query ran every
-//!   wildcard glob: 94% of verdict time on the production rule set.
+//! - **Wildcards**: a match starts at the first letter of a label, so a
+//!   wildcard is indexed by its first four bytes (`ads.*.example.com` →
+//!   `ads.`) and a query checks only those that start like one of its
+//!   labels. One whose `*` comes earlier is indexed by the complete
+//!   labels after its last `*` (`*.ads.example.com` → `ads.example.com`),
+//!   and one without either is checked for every name.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::parse::{PatternRef, RuleRef};
 use crate::{MatchedRule, RuleAction, Verdict};
@@ -101,7 +102,7 @@ impl Store {
     }
 }
 
-/// Sorted, deduplicated byte keys → rule ids. Structure of arrays: a
+/// Deduplicated byte keys, equal ones adjacent → rule ids. Structure of arrays: a
 /// 9-byte entry instead of a padded 12-byte tuple.
 #[derive(Debug, Default)]
 struct KeyIndex {
@@ -109,6 +110,35 @@ struct KeyIndex {
     offs: Vec<u32>,
     lens: Vec<u8>,
     rules: Vec<u32>,
+    /// Open-addressing table over the distinct keys, at most 3/4 full:
+    /// the position of a key's first entry plus one in the low bits, a
+    /// tag from its hash in the rest. 0 is empty. Most names match no
+    /// rule, and the tag rejects those without reading the arena.
+    table: Vec<u32>,
+    /// Bits of a table word that hold the position.
+    pos_bits: u32,
+}
+
+/// Multiply-rotate over 8-byte words. Not for untrusted *insertions*:
+/// keys come from the operator's lists, queries only look up.
+fn hash_key(key: &[u8]) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h = key.len() as u64;
+    let (words, rest) = key.as_chunks::<8>();
+    for word in words {
+        h = (h ^ u64::from_le_bytes(*word))
+            .wrapping_mul(K)
+            .rotate_left(29);
+    }
+    if !rest.is_empty() {
+        let mut last = [0u8; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        h = (h ^ u64::from_le_bytes(last))
+            .wrapping_mul(K)
+            .rotate_left(29);
+    }
+    h = (h ^ (h >> 32)).wrapping_mul(K);
+    h ^ (h >> 29)
 }
 
 impl KeyIndex {
@@ -126,19 +156,42 @@ impl KeyIndex {
         &self.arena[off..off + usize::from(self.lens[i])]
     }
 
-    /// Sort by key, then rebuild the arena with each distinct key once.
+    /// Entry numbers with equal keys side by side. Sorts by hash, which
+    /// needs no arena reads: comparing millions of names took most of the
+    /// build. Names that share a hash are then sorted by key.
+    fn grouped(&self) -> Vec<u32> {
+        let n = u32::try_from(self.rules.len()).expect("index too large");
+        let mut hashed: Vec<u64> = (0..n)
+            .map(|i| (hash_key(self.key(i as usize)) & HASH_HALF) | u64::from(i))
+            .collect();
+        hashed.sort_unstable();
+        for run in hashed.chunk_by_mut(|a, b| a & HASH_HALF == b & HASH_HALF) {
+            if run.len() > 1 {
+                run.sort_unstable_by(|&a, &b| {
+                    self.key(entry_of(a))
+                        .cmp(self.key(entry_of(b)))
+                        .then(a.cmp(&b))
+                });
+            }
+        }
+        hashed
+            .into_iter()
+            .map(|h| u32::try_from(entry_of(h)).expect("low half"))
+            .collect()
+    }
+
+    /// Group by key, then rebuild the arena with each distinct key once.
     /// Calls `relocate(rule, new_off)` so rules that borrow their text
     /// from this arena follow their key.
     fn finish(&mut self, mut relocate: impl FnMut(u32, u32)) {
         let n = self.rules.len();
-        let mut order: Vec<u32> = (0..u32::try_from(n).expect("index too large")).collect();
-        order.sort_unstable_by(|&a, &b| self.key(a as usize).cmp(self.key(b as usize)));
+        let order = self.grouped();
 
         let mut arena = Vec::with_capacity(self.arena.len() / 2);
         let mut offs = Vec::with_capacity(n);
         let mut lens = Vec::with_capacity(n);
         let mut rules = Vec::with_capacity(n);
-        let mut prev: Option<(usize, u32)> = None; // (sorted pos, new off)
+        let mut prev: Option<(usize, u32)> = None; // (grouped pos, new off)
         for (pos, &i) in order.iter().enumerate() {
             let i = i as usize;
             let new_off = match prev {
@@ -161,14 +214,62 @@ impl KeyIndex {
             offs,
             lens,
             rules,
+            table: Vec::new(),
+            pos_bits: 0,
         };
+        self.index_keys();
+    }
+
+    fn index_keys(&mut self) {
+        let n = self.rules.len();
+        let first = |i: usize| i == 0 || self.offs[i] != self.offs[i - 1];
+        let distinct = (0..n).filter(|&i| first(i)).count();
+        let slots = (distinct * 4 / 3 + 1).next_power_of_two();
+        let pos_bits = usize::BITS - n.leading_zeros();
+        let mut table = vec![0u32; slots];
+        for i in (0..n).filter(|&i| first(i)) {
+            let h = hash_key(self.key(i));
+            let mut slot = slot_of(h, slots);
+            while table[slot] != 0 {
+                slot = (slot + 1) & (slots - 1);
+            }
+            let pos = u32::try_from(i + 1).expect("index too large");
+            table[slot] = tag_of(h, pos_bits) | pos;
+        }
+        self.table = table;
+        self.pos_bits = pos_bits;
+    }
+
+    /// First entry whose key equals `needle`.
+    fn find(&self, needle: &[u8]) -> Option<usize> {
+        if self.rules.is_empty() {
+            return None;
+        }
+        let h = hash_key(needle);
+        let tag = tag_of(h, self.pos_bits);
+        let mask = pos_mask(self.pos_bits);
+        let mut slot = slot_of(h, self.table.len());
+        loop {
+            let word = self.table[slot];
+            if word == 0 {
+                return None;
+            }
+            if word & !mask == tag {
+                let i = (word & mask) as usize - 1;
+                if self.key(i) == needle {
+                    return Some(i);
+                }
+            }
+            slot = (slot + 1) & (self.table.len() - 1);
+        }
     }
 
     /// Rule ids whose key equals `needle`.
     fn equal_range<'a>(&'a self, needle: &'a [u8]) -> impl Iterator<Item = u32> + 'a {
-        let lo = partition_point(self.rules.len(), |i| self.key(i) < needle);
+        let lo = self.find(needle).unwrap_or(self.rules.len());
+        // Entries with one key are adjacent and share its offset.
         (lo..self.rules.len())
-            .take_while(move |&i| self.key(i) == needle)
+            .take_while(move |&i| self.offs[i] == self.offs[lo])
             .map(move |i| self.rules[i])
     }
 
@@ -177,21 +278,30 @@ impl KeyIndex {
             + self.offs.capacity() * 4
             + self.lens.capacity()
             + self.rules.capacity() * 4
+            + self.table.capacity() * 4
     }
 }
 
-/// `partition_point` over an index range (the keys are not a slice).
-fn partition_point(len: usize, pred: impl Fn(usize) -> bool) -> usize {
-    let (mut lo, mut hi) = (0, len);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if pred(mid) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
+/// The half of a hash kept next to an entry number while grouping.
+const HASH_HALF: u64 = 0xFFFF_FFFF_0000_0000;
+
+fn entry_of(hashed: u64) -> usize {
+    usize::try_from(hashed & !HASH_HALF).expect("32 bits")
+}
+
+fn slot_of(hash: u64, slots: usize) -> usize {
+    usize::try_from(hash & (slots as u64 - 1)).expect("fewer slots than usize")
+}
+
+/// The word bits that hold a position.
+fn pos_mask(pos_bits: u32) -> u32 {
+    u32::MAX.checked_shr(u32::BITS - pos_bits).unwrap_or(0)
+}
+
+/// The hash's high bits, in the word bits the position leaves free.
+#[allow(clippy::cast_possible_truncation, reason = "keeps the high half")]
+fn tag_of(hash: u64, pos_bits: u32) -> u32 {
+    (hash >> 32) as u32 & !pos_mask(pos_bits)
 }
 
 /// Write `domain`'s labels in reverse order into `out`
@@ -216,6 +326,38 @@ struct WildcardEntry {
     rule: u32,
 }
 
+/// The first bytes of a wildcard, or of a name from one of its labels on.
+type Head = [u8; 4];
+
+fn head(text: &[u8]) -> Option<Head> {
+    text.first_chunk().copied()
+}
+
+/// [`hash_key`] for the wildcard maps: the default hasher cost more than
+/// the rest of the lookup.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = self.0.rotate_left(5) ^ hash_key(bytes);
+    }
+
+    fn write_u8(&mut self, _: u8) {
+        // The terminator of a `str`: a map holds one kind of key.
+    }
+
+    fn write_usize(&mut self, _: usize) {
+        // The length of an array, always the same.
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type KeyMap<K> = HashMap<K, Vec<u32>, BuildHasherDefault<KeyHasher>>;
+
 /// The complete labels after a wildcard's last `*`: the suffix every
 /// name it can match must end with, at a label boundary.
 fn wildcard_anchor(expr: &str) -> Option<&str> {
@@ -232,9 +374,11 @@ pub struct Engine {
     subtree: KeyIndex,
     exact: KeyIndex,
     wildcards: Vec<WildcardEntry>,
-    /// Anchor suffix → wildcard indexes.
-    wildcard_buckets: HashMap<Box<str>, Vec<u32>>,
-    /// Wildcards with no anchor (`ads.example.*`): checked for every name.
+    /// First four bytes → wildcard indexes.
+    wildcard_heads: KeyMap<Head>,
+    /// Anchor suffix → indexes of the wildcards without a head.
+    wildcard_buckets: KeyMap<Box<str>>,
+    /// Wildcards with neither (`a*b`): checked for every name.
     wildcard_unanchored: Vec<u32>,
     list_count: usize,
 }
@@ -304,13 +448,16 @@ impl Engine {
                 let id = self.store.push(list, rule.line, except, FORM_VERBATIM);
                 self.store.push_verbatim(id, rule.text);
                 let idx = u32::try_from(self.wildcards.len()).expect("too many wildcards");
-                match wildcard_anchor(expr) {
-                    Some(anchor) => self
-                        .wildcard_buckets
+                let literal = expr.split('*').next().unwrap_or_default();
+                if let Some(head) = head(literal.as_bytes()) {
+                    self.wildcard_heads.entry(head).or_default().push(idx);
+                } else if let Some(anchor) = wildcard_anchor(expr) {
+                    self.wildcard_buckets
                         .entry(anchor.into())
                         .or_default()
-                        .push(idx),
-                    None => self.wildcard_unanchored.push(idx),
+                        .push(idx);
+                } else {
+                    self.wildcard_unanchored.push(idx);
                 }
                 self.wildcards.push(WildcardEntry {
                     expr: expr.as_ref().into(),
@@ -395,6 +542,11 @@ impl Engine {
                 .iter()
                 .map(|(k, v)| k.len() + v.capacity() * 4 + 48)
                 .sum::<usize>()
+            + self
+                .wildcard_heads
+                .values()
+                .map(|v| v.capacity() * 4 + 32)
+                .sum::<usize>()
     }
 
     /// Evaluate one query name (any case, optional trailing dot).
@@ -455,7 +607,18 @@ impl Engine {
             };
             let mut suffix = name;
             loop {
-                if let Some(bucket) = self.wildcard_buckets.get(suffix) {
+                if let Some(bucket) =
+                    head(suffix.as_bytes()).and_then(|h| self.wildcard_heads.get(&h))
+                {
+                    for &idx in bucket {
+                        if let Some(id) = check(idx) {
+                            return self.except(id);
+                        }
+                    }
+                }
+                if !self.wildcard_buckets.is_empty()
+                    && let Some(bucket) = self.wildcard_buckets.get(suffix)
+                {
                     for &idx in bucket {
                         if let Some(id) = check(idx) {
                             return self.except(id);
