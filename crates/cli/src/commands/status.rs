@@ -34,13 +34,26 @@ fn running_text(
             );
             let _ = write!(
                 text,
-                "\nupstream {} ({last}, {} queries, {} failures, {} reconnects)",
+                "\n{} {} ({last}, {} queries, {} failures, {} reconnects)",
+                if entry["backup"] == true {
+                    "backup"
+                } else {
+                    "upstream"
+                },
                 entry["url"].as_str().unwrap_or("?"),
                 entry["queries"],
                 entry["failures"],
                 entry["reconnects"],
             );
         }
+    }
+    if let Some(count) = pool["resolved_by_backup"].as_u64()
+        && count > 0
+    {
+        let _ = write!(
+            text,
+            "\nnote: {count} queries answered by a backup since start"
+        );
     }
     if let Some(stuck) = pool["consecutive_all_failed"].as_u64()
         && stuck > 0
@@ -116,6 +129,7 @@ fn never_ran() -> Value {
         "log_events_dropped_recent": Value::Null,
         "upstreams": Value::Null,
         "queries_resolved": Value::Null,
+        "queries_resolved_by_backup": Value::Null,
         "queries_all_upstreams_failed": Value::Null,
         "consecutive_all_upstreams_failed": Value::Null,
     })
@@ -197,6 +211,7 @@ pub fn run(config: &Path, json: bool) -> ExitCode {
                 "log_events_dropped_recent": dropped_recent,
                 "upstreams": upstreams,
                 "queries_resolved": pool["resolved"],
+                "queries_resolved_by_backup": pool["resolved_by_backup"],
                 "queries_all_upstreams_failed": pool["all_failed_total"],
                 "consecutive_all_upstreams_failed": pool["consecutive_all_failed"],
             });

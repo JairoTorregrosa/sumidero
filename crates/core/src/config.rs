@@ -243,6 +243,9 @@ pub struct UpstreamsConfig {
     /// Upstream resolver URLs: `https://…/dns-query` (`DoH`) or
     /// `quic://host[:port]` (`DoQ`). All are queried in parallel.
     pub servers: Vec<String>,
+    /// Same URL forms, asked only when every one of `servers` fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup: Vec<String>,
     /// Plain IPs used to resolve the upstream hostnames themselves.
     pub bootstrap: Vec<std::net::IpAddr>,
     /// Per-attempt timeout in milliseconds.
@@ -370,11 +373,16 @@ impl Config {
                 "upstreams.servers: must not be empty".into(),
             ));
         }
-        for s in &self.upstreams.servers {
-            if !s.starts_with("https://") && !s.starts_with("quic://") {
-                return Err(ConfigError::Invalid(format!(
-                    "upstreams.servers: {s}: must use https:// or quic:// scheme"
-                )));
+        for (key, urls) in [
+            ("servers", &self.upstreams.servers),
+            ("backup", &self.upstreams.backup),
+        ] {
+            for s in urls {
+                if !s.starts_with("https://") && !s.starts_with("quic://") {
+                    return Err(ConfigError::Invalid(format!(
+                        "upstreams.{key}: {s}: must use https:// or quic:// scheme"
+                    )));
+                }
             }
         }
         // upstreams.bootstrap non-empty
@@ -536,12 +544,11 @@ list_dir = "/var/lib/sumidero/lists"
 
 [upstreams]
 # DoH / DoQ upstream resolvers, queried in parallel; the first answer
-# wins. Both of these refuse malicious names. Adding one that does not
-# (Google, for example) undoes that whenever it answers first.
-servers = [
-  "https://dns.quad9.net/dns-query",
-  "https://security.cloudflare-dns.com/dns-query",
-]
+# wins. Resolvers that refuse malicious names do not refuse the same ones,
+# so with several here a name passes whenever one that allows it is first.
+servers = ["https://security.cloudflare-dns.com/dns-query"]
+# Asked only when every server above fails.
+backup = ["https://dns.quad9.net/dns-query"]
 # Plain IPs for bootstrapping upstream hostname resolution.
 bootstrap = ["1.1.1.1", "9.9.9.9"]
 # Per-attempt timeout in milliseconds (100..=30000).
@@ -880,7 +887,8 @@ category = "threats"
             assert_eq!(cfg.filtering.profile, Some(profile));
             assert_eq!(cfg.server.bind.len(), 2);
             assert_eq!(cfg.server.allow.len(), 3);
-            assert_eq!(cfg.upstreams.servers.len(), 2);
+            assert_eq!(cfg.upstreams.servers.len(), 1);
+            assert_eq!(cfg.upstreams.backup.len(), 1);
             assert_eq!(cfg.upstreams.bootstrap.len(), 2);
             assert_eq!(cfg.upstreams.timeout_ms, 3000);
         }

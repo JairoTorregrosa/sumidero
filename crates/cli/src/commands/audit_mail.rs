@@ -77,6 +77,7 @@ pub fn run(config: &Path, json: bool, domain: &str, selectors: &[String]) -> Exi
 async fn audit(cfg: &Config, domain: &str, selectors: &[String]) -> Result<Report, String> {
     let pool = UpstreamPool::new(&UpstreamConfig {
         urls: cfg.upstreams.servers.clone(),
+        backup_urls: cfg.upstreams.backup.clone(),
         bootstrap_ips: cfg.upstreams.bootstrap.clone(),
         timeout_ms: cfg.upstreams.timeout_ms,
         extra_roots: cfg.extra_roots().map_err(|e| e.to_string())?,

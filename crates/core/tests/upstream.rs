@@ -22,8 +22,19 @@ async fn pool(
     timeout_ms: u64,
     budget: Duration,
 ) -> Result<UpstreamPool, Error> {
+    pool_with_backup(pki, urls, vec![], timeout_ms, budget).await
+}
+
+async fn pool_with_backup(
+    pki: &Pki,
+    urls: Vec<String>,
+    backup_urls: Vec<String>,
+    timeout_ms: u64,
+    budget: Duration,
+) -> Result<UpstreamPool, Error> {
     UpstreamPool::new(&UpstreamConfig {
         urls,
+        backup_urls,
         bootstrap_ips: vec![],
         timeout_ms,
         extra_roots: roots(pki),
@@ -104,6 +115,60 @@ async fn the_fastest_upstream_answers() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn a_backup_is_asked_only_when_every_server_fails() {
+    let (pki, server, backup) = two().await;
+    // Slower than the backup: in a race the backup would answer.
+    server.set_mode(Mode::Delay(Duration::from_millis(300)));
+    let p = pool_with_backup(
+        &pki,
+        vec![server.doh_url()],
+        vec![backup.doh_url()],
+        1000,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    p.resolve(&query("slow.test")).await.unwrap();
+    assert_eq!(server.asked("slow.test"), 1);
+    assert_eq!(backup.asked("slow.test"), 0);
+    assert_eq!(p.health().resolved_by_backup, 0);
+
+    for (mode, name) in [(Mode::ServFail, "servfail.test"), (Mode::Hang, "hang.test")] {
+        server.set_mode(mode);
+        p.resolve(&query(name)).await.unwrap();
+        assert_eq!(backup.asked(name), 1, "{name}");
+    }
+    let health = p.health();
+    assert_eq!((health.resolved, health.resolved_by_backup), (3, 2));
+    assert_eq!(health.consecutive_all_failed, 0);
+    assert!(!health.upstreams[0].backup && health.upstreams[1].backup);
+
+    // The hang was just noticed: the next names do not wait it out again.
+    let started = Instant::now();
+    for i in 0..10 {
+        p.resolve(&query(&format!("outage{i}.test"))).await.unwrap();
+    }
+    assert!(started.elapsed() < Duration::from_millis(500));
+
+    // One reply from the server, and the backup is out again.
+    server.set_mode(Mode::Answer);
+    while p.health().upstreams[0].consecutive_failures > 0 {
+        p.resolve(&query("probe.test")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+    p.resolve(&query("back.test")).await.unwrap();
+    assert_eq!(backup.asked("back.test"), 0);
+
+    backup.set_mode(Mode::ServFail);
+    server.set_mode(Mode::ServFail);
+    let Err(Error::AllFailed(reasons)) = p.resolve(&query("dead.test")).await else {
+        panic!("expected AllFailed");
+    };
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
 }
 
 #[tokio::test]
