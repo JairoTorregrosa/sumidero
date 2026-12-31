@@ -105,7 +105,7 @@ fn query() -> impl Strategy<Value = String> {
 
 /// One rule line in the v1 subset, built from a random domain.
 fn rule_line() -> impl Strategy<Value = String> {
-    let form = (domain(), 0u8..11).prop_map(|(d, kind)| match kind {
+    let form = (domain(), 0u8..13).prop_map(|(d, kind)| match kind {
         0 => format!("||{d}^"),
         1 => d,
         2 => format!("*.{d}"),
@@ -117,6 +117,9 @@ fn rule_line() -> impl Strategy<Value = String> {
         // Star inside a label, anchored on the labels after it.
         8 => format!("a*.{d}"),
         9 => format!("||*d*.{d}^"),
+        // Star after a few bytes: indexed by how it starts.
+        10 => format!("||trac*r.{d}^"),
+        11 => format!("exam*.{d}"),
         _ => format!("0.0.0.0 {d}"),
     });
     (proptest::bool::ANY, form).prop_map(|(except, line)| {
