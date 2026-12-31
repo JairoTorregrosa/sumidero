@@ -97,6 +97,27 @@ first. A list that cannot be fetched and has no stored copy is a fatal
 startup error, by design — refusing to start beats silently serving with
 filtering disabled.
 
+## Upgrade
+
+A release can add a list to a `profile`. Until that list is stored, the
+restart above has to download it first, and fails if its host is down. On
+the machine that serves DNS, store it before replacing the binary. The
+filter in use may block a list host, so check that the file has rules:
+
+```sh
+new=./target/release/sumidero
+$new --config /etc/sumidero/config.toml check     # names a missing list and its URL
+sudo curl -fsSL -o /var/lib/sumidero/lists/<name>.txt <url>
+$new --config /etc/sumidero/config.toml check     # "config OK"
+```
+
+The database schema only moves forward: an older binary refuses a newer
+database and does not start. To be able to go back, stop the daemon and
+copy `sumidero.sqlite` (with `-wal` and `-shm`, if present) before the
+first run of the new binary. `log` and `stats` open the database too, so
+they also upgrade it. Going back also means restoring a config that used
+new keys.
+
 List hosts are resolved through the configured encrypted upstreams, not
 the host's resolver, so a filtering resolver on the host (Cloudflare
 Families, for one, answers `0.0.0.0` for `nsfw.oisd.nl`) cannot keep a

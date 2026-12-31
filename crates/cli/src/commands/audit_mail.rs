@@ -19,6 +19,10 @@ use super::load_config;
 use crate::output::{emit_code, fail};
 
 const COMMAND: &str = "audit-mail";
+/// Far above what a record within SPF's own limits needs. Past it the
+/// answers count as failed, so a hostile record ends in `unknown`
+/// instead of thousands of queries.
+const MAX_QUESTIONS: usize = 300;
 
 pub fn run(config: &Path, json: bool, domain: &str, selectors: &[String]) -> ExitCode {
     let name = normalize(domain);
@@ -91,6 +95,11 @@ async fn audit(cfg: &Config, domain: &str, selectors: &[String]) -> Result<Repor
         };
         let mut tasks = JoinSet::new();
         for question in questions {
+            if answers.len() + tasks.len() >= MAX_QUESTIONS {
+                let why = format!("not asked: over {MAX_QUESTIONS} DNS queries");
+                answers.insert(question, Answer::Failed(why));
+                continue;
+            }
             let pool = Arc::clone(&pool);
             tasks.spawn(async move {
                 let answer = ask(&pool, &question).await;

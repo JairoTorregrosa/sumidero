@@ -139,6 +139,35 @@ async fn a_failed_lookup_is_unknown_not_missing() {
     }
 }
 
+/// Every record includes 40 more: followed freely, 1,600 queries by the
+/// second level.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hostile_spf_tree_does_not_multiply_queries() {
+    let w = World::new().await;
+    let includes = |prefix: &str| {
+        let list: Vec<String> = (0..40)
+            .map(|i| format!("include:{prefix}{i}.example.net"))
+            .collect();
+        format!("v=spf1 {} -all", list.join(" "))
+    };
+    w.upstream.add_mx("example.com", &["mx.example.com."]);
+    w.upstream.add_txt("example.com", &[&includes("a")]);
+    for i in 0..40 {
+        let name = format!("a{i}.example.net");
+        w.upstream.add_txt(&name, &[&includes(&format!("b{i}-"))]);
+        for j in 0..40 {
+            let name = format!("b{i}-{j}.example.net");
+            w.upstream
+                .add_txt(&name, &[&includes(&format!("c{i}-{j}-"))]);
+        }
+    }
+    let (code, v) = w.json(&["example.com"]).await;
+    assert_eq!(code, Some(9), "{v:#}");
+    assert_eq!(finding(&v, "spf.lookups")["status"], "fail");
+    let asked = w.upstream.queries();
+    assert!(asked <= 320, "{asked} queries");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn human_output_shows_the_record_to_publish_and_no_control_characters() {
     let w = World::new().await;

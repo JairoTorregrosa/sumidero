@@ -1,5 +1,5 @@
 //! Mail authentication published in DNS: SPF (RFC 7208), DMARC
-//! (RFC 7489) and DKIM (RFC 6376).
+//! (RFC 9989) and DKIM (RFC 6376).
 //!
 //! No I/O. [`evaluate`] works on the [`Answers`] it is given and either
 //! returns the finished [`Report`] or the questions it still needs; the
@@ -1203,20 +1203,27 @@ fn check_dmarc(domain: &str, silent: bool, look: &Lookups<'_>, report: &mut Repo
             ),
         );
     }
-    report_dmarc_policy(&tags, requested, silent, report).publish = if requested == Policy::Reject {
-        None
-    } else {
-        reject(with_reject(&tags))
-    };
+    report_dmarc_policy(&tags, requested, silent, report).publish =
+        if requested == Policy::Reject && !testing(&tags) {
+            None
+        } else {
+            reject(with_reject(&tags))
+        };
     report_dmarc_tags(&tags, requested, report);
     report_dmarc_rua(domain, &tags, silent, report);
+}
+
+/// `t=y` (RFC 9989 section 4.7): receivers are asked not to apply the
+/// policy yet.
+fn testing(tags: &Tags) -> bool {
+    tags.get("t").is_some_and(|v| v.eq_ignore_ascii_case("y"))
 }
 
 /// The same record with `p=reject` everywhere, keeping its other tags.
 fn with_reject(tags: &Tags) -> String {
     let mut out = DMARC_REJECT.to_owned();
     for (tag, value) in &tags.tags {
-        if !matches!(tag.as_str(), "v" | "p" | "sp" | "pct") {
+        if !matches!(tag.as_str(), "v" | "p" | "sp" | "pct" | "t") {
             let _ = write!(out, "; {tag}={value}");
         }
     }
@@ -1265,6 +1272,14 @@ fn report_dmarc_policy<'r>(
     report: &'r mut Report,
 ) -> &'r mut Finding {
     let (status, detail) = match requested {
+        Policy::Reject if testing(tags) => (
+            Status::Warn,
+            "test mode (t=y): receivers are asked to send mail that fails to spam, not to reject it",
+        ),
+        Policy::Quarantine if testing(tags) => (
+            Status::Warn,
+            "test mode (t=y): receivers are asked to deliver mail that fails",
+        ),
         Policy::None => (
             Status::Warn,
             "monitoring only: mail that fails is still delivered",
@@ -1276,7 +1291,10 @@ fn report_dmarc_policy<'r>(
         Policy::Quarantine => (Status::Pass, "mail that fails goes to spam"),
         Policy::Reject => (Status::Pass, "mail that fails is rejected"),
     };
-    let observed = format!("p={}", tags.get("p").unwrap_or_default());
+    let mut observed = format!("p={}", tags.get("p").unwrap_or_default());
+    if testing(tags) {
+        observed += "; t=y";
+    }
     report.add("dmarc.policy", status, observed, detail)
 }
 
@@ -1315,7 +1333,10 @@ fn report_dmarc_tags(tags: &Tags, requested: Policy, report: &mut Report) {
             Some(100) => (Status::Pass, "the policy covers all mail".to_owned()),
             Some(n) => (
                 Status::Warn,
-                format!("the policy covers only {n}% of the mail that fails"),
+                format!(
+                    "older receivers apply the policy to only {n}% of the mail that fails; RFC \
+                     9989 removed this tag, so newer ones apply it to all"
+                ),
             ),
             None => (Status::Warn, "not a number from 0 to 100".to_owned()),
         };
@@ -2069,6 +2090,9 @@ mod tests {
             ("v=DMARC1; p=reject; pct=20", "dmarc.pct", Status::Warn),
             ("v=DMARC1; p=reject; pct=101", "dmarc.pct", Status::Warn),
             ("v=DMARC1; p=reject; pct=", "dmarc.pct", Status::Warn),
+            ("v=DMARC1; p=reject; t=y", "dmarc.policy", Status::Warn),
+            ("v=DMARC1; p=quarantine; t=Y", "dmarc.policy", Status::Warn),
+            ("v=DMARC1; p=reject; t=n", "dmarc.policy", Status::Pass),
             ("v=DMARC1; p=reject", "dmarc.rua", Status::Warn),
             (
                 "v=DMARC1; p=reject; rua=a@b.example",
@@ -2131,6 +2155,19 @@ mod tests {
             after.count(Status::Pass),
             after.findings.len(),
             "{after:#?}"
+        );
+    }
+
+    #[test]
+    fn a_domain_without_mail_in_dmarc_test_mode_is_told_to_leave_it() {
+        let report = Zone::bare()
+            .set(D, Kind::Mx, records(&[""]))
+            .txt(D, &["v=spf1 -all"])
+            .txt("_dmarc.example.com", &["v=DMARC1; p=reject; t=y"])
+            .audit(&[]);
+        assert_eq!(
+            published(&report, "dmarc.policy").as_deref(),
+            Some("_dmarc.example.com v=DMARC1; p=reject")
         );
     }
 
