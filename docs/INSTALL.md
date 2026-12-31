@@ -121,8 +121,16 @@ they also upgrade it.
 
 To go back, stop the daemon and delete the current `sumidero.sqlite`,
 `-wal` and `-shm` before copying the backup in: SQLite would replay a
-leftover `-wal` over the older file and corrupt it. Then restore the old
-binary, and the old config if the new one uses new keys.
+leftover `-wal` over the older file and corrupt it. The copy belongs to
+root and the daemon could not write to it, so give it the directory's
+owner:
+
+```sh
+sudo sh -c 'cd /var/lib/sumidero && chown --reference=lists sumidero.sqlite*'
+```
+
+Then restore the old binary, and the old config if the new one uses new
+keys, and start the daemon.
 
 List hosts are resolved through the configured encrypted upstreams, not
 the host's resolver, so a filtering resolver on the host (Cloudflare
