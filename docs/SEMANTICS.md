@@ -118,7 +118,10 @@ client without EDNS never gets an OPT record back.
   that does not block it: racing several weakens each one's blocking.
 - **Backups**: `upstreams.backup` is raced the same way, with its own
   `timeout_ms`, only when every one of `upstreams.servers` failed that
-  query. `status` counts those answers (`queries_resolved_by_backup`).
+  query. While no server replies at all (its last query timed out or
+  found no connection), both are raced together, so an outage costs one
+  timeout and not one per name; the first reply from a server ends that.
+  `status` counts those answers (`queries_resolved_by_backup`).
 
 ## 5. CNAME chain check
 

@@ -595,6 +595,7 @@ impl<U: Upstream> Pipeline<U> {
                 key: key.clone(),
             };
             let failures = Arc::clone(&self.failures);
+            let started = Instant::now();
             tokio::spawn(async move {
                 let answer = match upstream.resolve(&req).await {
                     Ok(answer) => {
@@ -602,7 +603,9 @@ impl<U: Upstream> Pipeline<U> {
                         Some(answer)
                     }
                     Err(err) => {
-                        let hold = failures.record(key.clone(), now);
+                        // Held from the failure, not from the query: a lookup
+                        // can take longer than the hold.
+                        let hold = failures.record(key.clone(), now + started.elapsed());
                         tracing::warn!(
                             qname,
                             %err,

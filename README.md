@@ -39,7 +39,7 @@ SQLite log. No web UI.
   why.
 - **Encrypted upstreams only** (DoH, DoQ). Each miss races all
   configured servers; the first usable answer wins, and backups are asked
-  only when every server fails. Dead connections —
+  only when the servers fail. Dead connections —
   including silent hangs — are torn down and rebuilt in the background
   with backoff. An upstream that only answers SERVFAIL counts as down.
 - **Cache with serve-stale**: LRU, bounded by entries and by estimated

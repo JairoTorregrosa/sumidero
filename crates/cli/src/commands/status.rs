@@ -52,7 +52,7 @@ fn running_text(
     {
         let _ = write!(
             text,
-            "\nWARNING: {count} queries answered by a backup because every server failed"
+            "\nnote: {count} queries answered by a backup since start"
         );
     }
     if let Some(stuck) = pool["consecutive_all_failed"].as_u64()

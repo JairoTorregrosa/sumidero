@@ -194,7 +194,7 @@ alerting:
 | `lists[]` | each list in force: `origin`, `rules`, `verified_age_secs` |
 | `last_reload` | last load: `trigger`, `ok`, `error`, `duration_ms` |
 | `consecutive_all_upstreams_failed` | queries since any upstream last answered — non-zero means clients are getting SERVFAIL |
-| `queries_resolved_by_backup` | queries every server failed and an `upstreams.backup` answered, since start |
+| `queries_resolved_by_backup` | queries answered by an `upstreams.backup`, since start |
 | `log_events_dropped_recent` | events lost since the last sample — **this is the alertable one** |
 | `log_events_dropped` | lifetime total, diagnostic only (never goes back down) |
 | `upstreams[].last_success_secs_ago` | per-upstream last answer |

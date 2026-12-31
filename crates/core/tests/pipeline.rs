@@ -847,7 +847,7 @@ async fn broken_name_is_asked_once_per_hold_not_once_per_query() {
     );
 
     // The hold ends; the next failure doubles it to 10 s.
-    let t1 = t0 + Duration::from_secs(5);
+    let t1 = t0 + Duration::from_secs(6);
     f.pipeline.handle_at(&q, CLIENT, t1).await;
     assert_eq!(f.up.asked("broken.test"), 2);
     f.pipeline
@@ -899,6 +899,12 @@ async fn upstream_outage_answers_repeats_instantly_instead_of_timing_out_again()
         started.elapsed() < Duration::from_millis(50),
         "the repeat is answered from the hold"
     );
+    // The hold runs from the failure (250 ms in), not from the query.
+    let started = Instant::now();
+    f.pipeline
+        .handle_at(&q, CLIENT, t0 + Duration::from_millis(5100))
+        .await;
+    assert!(started.elapsed() < Duration::from_millis(50));
 }
 
 #[tokio::test]

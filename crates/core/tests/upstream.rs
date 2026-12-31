@@ -146,6 +146,23 @@ async fn a_backup_is_asked_only_when_every_server_fails() {
     assert_eq!(health.consecutive_all_failed, 0);
     assert!(!health.upstreams[0].backup && health.upstreams[1].backup);
 
+    // The hang was just noticed: the next names do not wait it out again.
+    let started = Instant::now();
+    for i in 0..10 {
+        p.resolve(&query(&format!("outage{i}.test"))).await.unwrap();
+    }
+    assert!(started.elapsed() < Duration::from_millis(500));
+
+    // One reply from the server, and the backup is out again.
+    server.set_mode(Mode::Answer);
+    while p.health().upstreams[0].consecutive_failures > 0 {
+        p.resolve(&query("probe.test")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+    p.resolve(&query("back.test")).await.unwrap();
+    assert_eq!(backup.asked("back.test"), 0);
+
     backup.set_mode(Mode::ServFail);
     server.set_mode(Mode::ServFail);
     let Err(Error::AllFailed(reasons)) = p.resolve(&query("dead.test")).await else {

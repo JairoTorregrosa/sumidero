@@ -3,14 +3,15 @@
 //! [`UpstreamPool`] fans out every query to **all** configured servers
 //! concurrently and returns the first successful response, stamping the
 //! original query id onto the response before returning it. The backups,
-//! if any, are asked only when every server failed that query.
+//! if any, are asked only when every server failed that query, or at once
+//! while no server is replying.
 
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
@@ -499,6 +500,9 @@ struct ReconnectingUpstream {
     failures: AtomicU64,
     reconnects: AtomicU64,
     consecutive_failures: AtomicU64,
+    /// The last query got no reply at all (no connection, dead or hung).
+    /// Any reply clears it, SERVFAIL included: that is about one name.
+    unresponsive: AtomicBool,
     /// Unix seconds of the last successful answer; 0 means never.
     last_success_ts: AtomicI64,
 }
@@ -517,6 +521,7 @@ impl ReconnectingUpstream {
             failures: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
             consecutive_failures: AtomicU64::new(0),
+            unresponsive: AtomicBool::new(false),
             last_success_ts: AtomicI64::new(0),
         }
     }
@@ -684,21 +689,22 @@ impl ReconnectingUpstream {
 
         let (generation, transport) = match self.acquire(deadline).await {
             Ok(pair) => pair,
-            Err(err) => return Err(self.record_failure(err)),
+            Err(err) => return Err(self.record_no_reply(err)),
         };
-        let first_err =
-            match tokio::time::timeout_at(deadline, transport.send_query(msg.clone())).await {
-                Ok(Ok(response)) => return self.judge(response),
-                // One bad answer does not condemn the connection.
-                Ok(Err(SendError::Query(err))) => return Err(self.record_failure(err)),
-                Ok(Err(SendError::Fatal(err))) => err,
-                Err(_) => {
-                    // A silent hang poisons every query multiplexed onto
-                    // this connection: tear it down like a fatal error.
-                    self.invalidate(generation, "query timed out on this connection");
-                    return Err(self.record_failure(format!("{}: timed out", self.factory.label())));
-                }
-            };
+        let first_err = match tokio::time::timeout_at(deadline, transport.send_query(msg.clone()))
+            .await
+        {
+            Ok(Ok(response)) => return self.judge(response),
+            // One bad answer does not condemn the connection.
+            Ok(Err(SendError::Query(err))) => return Err(self.record_failure(err)),
+            Ok(Err(SendError::Fatal(err))) => err,
+            Err(_) => {
+                // A silent hang poisons every query multiplexed onto
+                // this connection: tear it down like a fatal error.
+                self.invalidate(generation, "query timed out on this connection");
+                return Err(self.record_no_reply(format!("{}: timed out", self.factory.label())));
+            }
+        };
 
         // A dead exchange fails every later send the same way: replace
         // it. Servers close idle connections routinely (Quad9 every
@@ -712,7 +718,7 @@ impl ReconnectingUpstream {
         self.invalidate(generation, &first_err);
         let (generation, fresh) = match self.acquire(deadline).await {
             Ok(pair) => pair,
-            Err(err) => return Err(self.record_failure(format!("{first_err}; {err}"))),
+            Err(err) => return Err(self.record_no_reply(format!("{first_err}; {err}"))),
         };
         match tokio::time::timeout_at(deadline, fresh.send_query(msg)).await {
             Ok(Ok(response)) => self
@@ -723,11 +729,11 @@ impl ReconnectingUpstream {
             }
             Ok(Err(SendError::Fatal(err))) => {
                 self.invalidate(generation, &err);
-                Err(self.record_failure(format!("{first_err}; after reconnect: {err}")))
+                Err(self.record_no_reply(format!("{first_err}; after reconnect: {err}")))
             }
             Err(_) => {
                 self.invalidate(generation, "query timed out on this connection");
-                Err(self.record_failure(format!(
+                Err(self.record_no_reply(format!(
                     "{first_err}; after reconnect: {}: timed out",
                     self.factory.label()
                 )))
@@ -744,6 +750,7 @@ impl ReconnectingUpstream {
     /// verdict on the query, not on the transport.
     fn judge(&self, response: Message) -> Result<Message, String> {
         use hickory_resolver::proto::op::ResponseCode;
+        self.unresponsive.store(false, Ordering::Relaxed);
         let rcode = response.metadata.response_code;
         if matches!(
             rcode,
@@ -770,6 +777,12 @@ impl ReconnectingUpstream {
         {
             *probation_until = None;
         }
+    }
+
+    /// [`Self::record_failure`] for a query that got no reply.
+    fn record_no_reply(&self, err: String) -> String {
+        self.unresponsive.store(true, Ordering::Relaxed);
+        self.record_failure(err)
     }
 
     /// Count a failed query and return the error unchanged.
@@ -1035,7 +1048,8 @@ impl UpstreamPool {
     ///
     /// The DO (DNSSEC OK) bit is set on the outgoing query. All servers
     /// are queried concurrently with the configured timeout; if every one
-    /// fails, all backups are, with a timeout of their own. The first
+    /// fails, all backups are, with a timeout of their own. While no
+    /// server replies, servers and backups are queried together. The first
     /// successful response wins; its id is overwritten with the original
     /// query id before returning.
     ///
@@ -1053,13 +1067,26 @@ impl UpstreamPool {
 
         let original_id = query.metadata.id;
         let mut errors = Vec::new();
-        let (servers, backups) = self.upstreams.split_at(self.servers);
-        for (tier, by_backup) in [(servers, false), (backups, true)] {
-            if let Some(mut response) = self.race(tier, &outgoing, &mut errors).await {
+        let all = 0..self.upstreams.len();
+        let (servers, backups) = (0..self.servers, self.servers..all.end);
+        // Waiting out the timeout again for servers that are not replying
+        // would make every query slow for the whole outage, so backups are
+        // then asked at once. The servers still are too: their first reply
+        // ends it.
+        let tiers = if self.upstreams[servers.clone()]
+            .iter()
+            .all(|u| u.unresponsive.load(Ordering::Relaxed))
+        {
+            vec![all]
+        } else {
+            vec![servers, backups]
+        };
+        for tier in tiers {
+            if let Some((i, mut response)) = self.race(tier, &outgoing, &mut errors).await {
                 // Stamp the original query id (DoQ forces id 0).
                 response.metadata.id = original_id;
                 self.resolved.fetch_add(1, Ordering::Relaxed);
-                if by_backup {
+                if i >= self.servers {
                     self.resolved_by_backup.fetch_add(1, Ordering::Relaxed);
                 }
                 self.consecutive_all_failed.store(0, Ordering::Relaxed);
@@ -1071,14 +1098,14 @@ impl UpstreamPool {
         Err(Error::AllFailed(errors))
     }
 
-    /// The first usable answer from `tier`, or `None` with the reason of
-    /// each failure added to `errors`.
+    /// The first usable answer from `tier` and which upstream gave it, or
+    /// `None` with the reason of each failure added to `errors`.
     async fn race(
         &self,
-        tier: &[Arc<ReconnectingUpstream>],
+        tier: std::ops::Range<usize>,
         outgoing: &Message,
         errors: &mut Vec<String>,
-    ) -> Option<Message> {
+    ) -> Option<(usize, Message)> {
         // Each send bounds every await inside it by this deadline, so a
         // hang is seen by the upstream's own failure handling (tear-down,
         // reconnect, health counters), not just by the pool.
@@ -1089,19 +1116,19 @@ impl UpstreamPool {
         // handling, so a slower upstream whose connection died would
         // never notice as long as a faster one kept answering.
         let (tx, mut rx) = tokio::sync::mpsc::channel(tier.len().max(1));
-        for upstream in tier {
+        for i in tier {
             let msg = outgoing.clone();
             let tx = tx.clone();
-            let upstream = Arc::clone(upstream);
+            let upstream = Arc::clone(&self.upstreams[i]);
             tokio::spawn(async move {
-                let _ = tx.send(upstream.send(msg, deadline).await).await;
+                let _ = tx.send((i, upstream.send(msg, deadline).await)).await;
             });
         }
         drop(tx);
 
-        while let Some(result) = rx.recv().await {
+        while let Some((i, result)) = rx.recv().await {
             match result {
-                Ok(response) => return Some(response),
+                Ok(response) => return Some((i, response)),
                 Err(e) => errors.push(e),
             }
         }

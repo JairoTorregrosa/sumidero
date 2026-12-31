@@ -52,7 +52,7 @@ impl Pki {
     /// If key generation or signing fails (never on a working host).
     #[must_use]
     pub fn new() -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("ca params");
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         ca_params
@@ -98,7 +98,7 @@ impl Pki {
     }
 
     fn cert_resolver(&self) -> Arc<dyn rustls::server::ResolvesServerCert> {
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let ck =
             rustls::sign::CertifiedKey::from_der(vec![self.cert.clone()], self.key(), &provider)
                 .expect("certified key");
