@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sumidero_filter::{IssueReason, LineIssue};
 
-use crate::config::ListSource;
+use crate::config::{ListCategory, ListSource};
 use crate::upstream::UpstreamPool;
 
 /// Largest list body accepted. The biggest list in use (`OISD` big) is
@@ -123,6 +123,8 @@ impl ListOrigin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListReport {
     pub name: String,
+    #[serde(default)]
+    pub category: Option<ListCategory>,
     #[serde(flatten)]
     pub origin: ListOrigin,
     pub rules: usize,
@@ -313,6 +315,7 @@ pub async fn load(
         log_issue_summary(&name, &issues);
         let report = ListReport {
             name: name.clone(),
+            category: source.category,
             origin: acquired.origin,
             rules: count,
             issues: issues.len(),

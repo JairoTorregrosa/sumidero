@@ -118,6 +118,7 @@ path = {db_path:?}
                 verdict,
                 rule: matches!(verdict, VerdictKind::Blocked).then(|| "||blocked.test^".into()),
                 list: matches!(verdict, VerdictKind::Blocked).then_some(0),
+                category: None,
                 source,
                 rcode,
                 duration_us: 250,

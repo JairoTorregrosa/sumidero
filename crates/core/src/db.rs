@@ -21,6 +21,8 @@ use rusqlite::{Connection, params};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
+use crate::config::ListCategory;
+
 /// Errors from database operations.
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -71,6 +73,20 @@ impl VerdictKind {
                 Box::from(format!("unknown verdict: {other}")),
             ))),
         }
+    }
+}
+
+fn category_from_db(s: &str) -> Result<ListCategory, DbError> {
+    match s {
+        "threats" => Ok(ListCategory::Threats),
+        "bypass" => Ok(ListCategory::Bypass),
+        "adult" => Ok(ListCategory::Adult),
+        "ads" => Ok(ListCategory::Ads),
+        other => Err(DbError::Sql(rusqlite::Error::FromSqlConversionFailure(
+            10,
+            rusqlite::types::Type::Text,
+            Box::from(format!("unknown list category: {other}")),
+        ))),
     }
 }
 
@@ -132,6 +148,8 @@ pub struct QueryRecord {
     /// Rule text + list index when verdict is Blocked/Excepted.
     pub rule: Option<String>,
     pub list: Option<usize>,
+    /// Category of the rule that blocked it, as configured at the time.
+    pub category: Option<ListCategory>,
     pub source: ResponseSource,
     /// DNS RCODE of the answer sent to the client.
     pub rcode: u16,
@@ -256,6 +274,21 @@ pub struct Stats {
     pub top_queried: Vec<(String, u64)>,
     /// (qname, count), most-blocked first.
     pub top_blocked: Vec<(String, u64)>,
+    /// Blocks per category, most first; `None` is a list without one.
+    pub blocked_by_category: Vec<(Option<ListCategory>, u64)>,
+    /// Devices that asked for threat or bypass names, threats first.
+    pub flagged_devices: Vec<FlaggedDevice>,
+}
+
+/// One device with blocked threat or bypass queries in the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlaggedDevice {
+    pub client: String,
+    pub category: ListCategory,
+    pub queries: u64,
+    /// The latest such query.
+    pub last_qname: String,
+    pub last_ts: i64,
 }
 
 /// One shadow-mode divergence row.
@@ -289,7 +322,7 @@ impl std::fmt::Debug for Db {
 /// v2 added `daemon_stats.log_events_dropped_recent`; v3 added the
 /// `rewritten` verdict; see
 /// [`migrate_schema`].
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 // ---------------------------------------------------------------------------
 // Schema helpers
@@ -323,7 +356,8 @@ fn create_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             list INTEGER,
             source TEXT NOT NULL,
             rcode INTEGER NOT NULL,
-            duration_us INTEGER NOT NULL
+            duration_us INTEGER NOT NULL,
+            category TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_queries_ts ON queries(ts);
 
@@ -426,6 +460,18 @@ fn migrate_schema(conn: &Connection, from: u32) -> Result<(), DbError> {
                 "ALTER TABLE daemon_stats ADD COLUMN runtime_json TEXT NOT NULL DEFAULT '{}'",
                 [],
             )?;
+        }
+    }
+    if from < 5 {
+        // v4 -> v5: what each block protected against. Older rows stay
+        // NULL: list indexes move with the config, so their category
+        // cannot be known.
+        let has_column = conn
+            .prepare("SELECT * FROM queries LIMIT 0")?
+            .column_names()
+            .contains(&"category");
+        if !has_column {
+            conn.execute("ALTER TABLE queries ADD COLUMN category TEXT", [])?;
         }
     }
     Ok(())
@@ -564,8 +610,8 @@ fn process_batch_inner(
             Msg::Event(LogEvent::Query(q)) => {
                 // Cached statement: parsed once per connection, not per row.
                 tx.prepare_cached(
-                    "INSERT INTO queries (ts, client, qname, qtype, verdict, rule, list, source, rcode, duration_us) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    "INSERT INTO queries (ts, client, qname, qtype, verdict, rule, list, source, rcode, duration_us, category) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 )?
                 .execute(params![
                         q.ts,
@@ -578,6 +624,7 @@ fn process_batch_inner(
                         q.source.as_str(),
                         i64::from(q.rcode),
                         i64::from(q.duration_us),
+                        q.category.map(ListCategory::as_str),
                     ])?;
             }
             Msg::Event(LogEvent::Divergence {
@@ -625,6 +672,10 @@ fn row_to_query_record(row: &rusqlite::Row<'_>) -> Result<QueryRecord, DbError> 
     })?;
     let verdict = VerdictKind::from_db(&verdict_str)?;
     let list = list_val.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+    let category = row
+        .get::<_, Option<String>>(10)?
+        .map(|s| category_from_db(&s))
+        .transpose()?;
     let source = ResponseSource::from_db(&source_str)?;
     let rcode = u16::try_from(rcode_i64).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Integer, Box::new(e))
@@ -641,6 +692,7 @@ fn row_to_query_record(row: &rusqlite::Row<'_>) -> Result<QueryRecord, DbError> 
         verdict,
         rule: row.get(5)?,
         list,
+        category,
         source,
         rcode,
         duration_us,
@@ -833,7 +885,7 @@ impl Db {
     pub fn recent_queries(&self, limit: u32) -> Result<Vec<QueryRecord>, DbError> {
         let conn = open_read_conn(&self.path)?;
         let mut stmt = conn.prepare(
-            "SELECT ts, client, qname, qtype, verdict, rule, list, source, rcode, duration_us \
+            "SELECT ts, client, qname, qtype, verdict, rule, list, source, rcode, duration_us, category \
              FROM queries ORDER BY ts DESC, id DESC LIMIT ?1",
         )?;
 
@@ -903,6 +955,37 @@ impl Db {
              GROUP BY qname ORDER BY cnt DESC LIMIT 10",
         )?;
 
+        let blocked_by_category = conn
+            .prepare(
+                "SELECT category, COUNT(*) FROM queries WHERE ts >= ?1 AND verdict = 'blocked' \
+                 GROUP BY category ORDER BY COUNT(*) DESC",
+            )?
+            .query_and_then(params![since_ts], |r| {
+                let category = r
+                    .get::<_, Option<String>>(0)?
+                    .map(|s| category_from_db(&s))
+                    .transpose()?;
+                Ok((category, u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0)))
+            })?
+            .collect::<Result<Vec<_>, DbError>>()?;
+        // With a bare MAX(ts), SQLite takes `qname` from that same row.
+        let flagged_devices = conn
+            .prepare(
+                "SELECT client, category, COUNT(*) AS n, qname, MAX(ts) FROM queries \
+                 WHERE ts >= ?1 AND verdict = 'blocked' AND category IN ('threats', 'bypass') \
+                 GROUP BY client, category ORDER BY category = 'bypass', n DESC",
+            )?
+            .query_and_then(params![since_ts], |r| {
+                Ok(FlaggedDevice {
+                    client: r.get(0)?,
+                    category: category_from_db(&r.get::<_, String>(1)?)?,
+                    queries: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                    last_qname: r.get(3)?,
+                    last_ts: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, DbError>>()?;
+
         Ok(Stats {
             total,
             blocked,
@@ -914,6 +997,8 @@ impl Db {
             failure_cached,
             top_queried,
             top_blocked,
+            blocked_by_category,
+            flagged_devices,
         })
     }
 
@@ -1034,6 +1119,7 @@ mod tests {
             verdict: VerdictKind::Allowed,
             rule: None,
             list: None,
+            category: None,
             source: ResponseSource::Upstream,
             rcode: 0,
             duration_us: 1500,
@@ -1129,6 +1215,7 @@ mod tests {
             verdict: VerdictKind::Rewritten,
             rule: Some("safe-search -> forcesafesearch.google.com".into()),
             list: None,
+            category: None,
             source: ResponseSource::Synth,
             rcode: 0,
             duration_us: 900,
@@ -1224,6 +1311,7 @@ mod tests {
             verdict: VerdictKind::Blocked,
             rule: Some("||ipv6.example.com^".to_string()),
             list: Some(3),
+            category: Some(ListCategory::Threats),
             source: ResponseSource::Synth,
             rcode: 3,
             duration_us: 42,

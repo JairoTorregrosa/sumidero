@@ -418,7 +418,9 @@ impl Engine {
             if self.store.is_except(id) {
                 true
             } else {
-                block.get_or_insert(id);
+                // Ids grow in list order: the earliest list that blocks
+                // a name gets the attribution, whatever its rule shape.
+                block = Some(block.map_or(id, |first| first.min(id)));
                 false
             }
         };

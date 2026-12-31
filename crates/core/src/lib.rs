@@ -20,6 +20,7 @@ pub mod lists;
 pub mod safesearch;
 pub mod server;
 pub mod shadow;
+pub mod signals;
 pub mod upstream;
 
 /// Fixed engineering calls from the settled design (not configurable).

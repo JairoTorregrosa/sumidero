@@ -197,7 +197,8 @@ pub struct MatchedRule<'a> {
 pub enum Verdict<'a> {
     /// No rule matched.
     NoMatch,
-    /// A block rule matched (and no exception did).
+    /// A block rule matched (and no exception did). When several lists
+    /// block the name, the earliest one is reported.
     Block {
         /// Index of the list (order of [`EngineBuilder::add_list`] calls).
         list: usize,
