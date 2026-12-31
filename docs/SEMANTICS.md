@@ -113,7 +113,12 @@ client without EDNS never gets an OPT record back.
   upstream at once; the first usable answer wins and gets the client's
   id. SERVFAIL, REFUSED and NOTIMP from an upstream are not usable and
   count as that upstream failing. Each leg is bounded by
-  `upstreams.timeout_ms`.
+  `upstreams.timeout_ms`. A resolver that blocks a name answers
+  NXDOMAIN or `0.0.0.0`, which is usable, but so is the address from one
+  that does not block it: racing several weakens each one's blocking.
+- **Backups**: `upstreams.backup` is raced the same way, with its own
+  `timeout_ms`, only when every one of `upstreams.servers` failed that
+  query. `status` counts those answers (`queries_resolved_by_backup`).
 
 ## 5. CNAME chain check
 

@@ -197,6 +197,7 @@ async fn build_target(spec: &str) -> Target {
     if let Some(urls) = spec.strip_prefix("pool:") {
         let cfg = UpstreamConfig {
             urls: urls.split(',').map(str::to_owned).collect(),
+            backup_urls: vec![],
             bootstrap_ips: vec![
                 "8.8.8.8".parse().expect("static IP"),
                 "9.9.9.9".parse().expect("static IP"),

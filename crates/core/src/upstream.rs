@@ -1,8 +1,9 @@
 //! Encrypted DNS upstream pool (`DoH` / `DoQ`).
 //!
-//! [`UpstreamPool`] fans out every query to **all** configured upstreams
+//! [`UpstreamPool`] fans out every query to **all** configured servers
 //! concurrently and returns the first successful response, stamping the
-//! original query id onto the response before returning it.
+//! original query id onto the response before returning it. The backups,
+//! if any, are asked only when every server failed that query.
 
 use std::fmt;
 use std::future::Future;
@@ -60,6 +61,9 @@ impl std::error::Error for Error {}
 pub struct UpstreamConfig {
     /// Upstream URLs (`https://…` or `quic://…`).
     pub urls: Vec<String>,
+    /// Asked only when every one of `urls` failed the query. A block by
+    /// one of `urls` is an answer, so a backup never overrides it.
+    pub backup_urls: Vec<String>,
     /// Bootstrap DNS server IPs used to resolve upstream hostnames.
     pub bootstrap_ips: Vec<IpAddr>,
     /// Per-upstream query timeout in milliseconds.
@@ -425,6 +429,8 @@ pub struct PoolHealth {
     pub upstreams: Vec<UpstreamHealth>,
     /// Queries answered by at least one upstream.
     pub resolved: u64,
+    /// Of those, the ones a backup answered because every server failed.
+    pub resolved_by_backup: u64,
     /// Queries where every upstream failed (the client got SERVFAIL).
     pub all_failed_total: u64,
     /// Consecutive all-upstreams-failed queries; non-zero means the
@@ -437,6 +443,8 @@ pub struct PoolHealth {
 pub struct UpstreamHealth {
     /// The configured upstream URL.
     pub url: String,
+    /// Asked only when every non-backup upstream fails.
+    pub backup: bool,
     /// `connected`, `connecting` or `down`. Informational: connections
     /// are rebuilt on demand, so a healthy upstream can read `down`
     /// between an idle drop and the next query. Judge health by
@@ -771,7 +779,7 @@ impl ReconnectingUpstream {
         err
     }
 
-    fn health(&self) -> UpstreamHealth {
+    fn health(&self, backup: bool) -> UpstreamHealth {
         let last = self.last_success_ts.load(Ordering::Relaxed);
         let (state, last_error) = {
             let state = self.lock();
@@ -783,6 +791,7 @@ impl ReconnectingUpstream {
         };
         UpstreamHealth {
             url: self.factory.label().to_owned(),
+            backup,
             state,
             connected: state == "connected",
             last_error,
@@ -801,8 +810,10 @@ impl ReconnectingUpstream {
 fn build_rustls_client_config(
     extra_roots: &[rustls::pki_types::CertificateDer<'static>],
 ) -> Result<rustls::ClientConfig, Error> {
-    // Ensure the ring CryptoProvider is installed process-wide (idempotent).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Installed process-wide (idempotent). aws-lc-rs rather than ring: it
+    // offers the post-quantum hybrid X25519MLKEM768 first, and falls back
+    // to X25519 with a server that does not have it.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let mut root_store: rustls::RootCertStore =
         webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
@@ -820,12 +831,17 @@ fn build_rustls_client_config(
 
 /// A pool of encrypted DNS upstreams.
 ///
-/// Queries are sent to **all** upstreams concurrently; the first
-/// successful response wins. Per-upstream timeout is enforced.
+/// Queries are sent to **all** servers concurrently; the first
+/// successful response wins. Only if all of them fail are the backups
+/// asked, the same way. Per-upstream timeout is enforced.
 pub struct UpstreamPool {
+    /// The servers, then the backups.
     upstreams: Vec<Arc<ReconnectingUpstream>>,
+    /// How many of `upstreams` are servers.
+    servers: usize,
     timeout: Duration,
     resolved: AtomicU64,
+    resolved_by_backup: AtomicU64,
     all_failed_total: AtomicU64,
     consecutive_all_failed: AtomicU64,
 }
@@ -835,7 +851,9 @@ impl fmt::Debug for UpstreamPool {
         f.debug_struct("UpstreamPool")
             .field("upstream_count", &self.upstreams.len())
             .field("timeout", &self.timeout)
+            .field("servers", &self.servers)
             .field("resolved", &self.resolved)
+            .field("resolved_by_backup", &self.resolved_by_backup)
             .field("all_failed_total", &self.all_failed_total)
             .field("consecutive_all_failed", &self.consecutive_all_failed)
             .finish()
@@ -848,8 +866,8 @@ fn factories(
     cfg: &UpstreamConfig,
     tls: &Arc<rustls::ClientConfig>,
 ) -> Result<Vec<NetworkFactory>, Error> {
-    let mut factories = Vec::with_capacity(cfg.urls.len());
-    for raw_url in &cfg.urls {
+    let mut factories = Vec::with_capacity(cfg.urls.len() + cfg.backup_urls.len());
+    for raw_url in cfg.urls.iter().chain(&cfg.backup_urls) {
         let kind = parse_upstream_url(raw_url)?;
         if cfg.bootstrap_ips.is_empty() {
             let host = match &kind {
@@ -987,8 +1005,10 @@ impl UpstreamPool {
             .collect();
         Ok(Self {
             upstreams,
+            servers: cfg.urls.len(),
             timeout,
             resolved: AtomicU64::new(0),
+            resolved_by_backup: AtomicU64::new(0),
             all_failed_total: AtomicU64::new(0),
             consecutive_all_failed: AtomicU64::new(0),
         })
@@ -998,8 +1018,14 @@ impl UpstreamPool {
     #[must_use]
     pub fn health(&self) -> PoolHealth {
         PoolHealth {
-            upstreams: self.upstreams.iter().map(|u| u.health()).collect(),
+            upstreams: self
+                .upstreams
+                .iter()
+                .enumerate()
+                .map(|(i, u)| u.health(i >= self.servers))
+                .collect(),
             resolved: self.resolved.load(Ordering::Relaxed),
+            resolved_by_backup: self.resolved_by_backup.load(Ordering::Relaxed),
             all_failed_total: self.all_failed_total.load(Ordering::Relaxed),
             consecutive_all_failed: self.consecutive_all_failed.load(Ordering::Relaxed),
         }
@@ -1007,10 +1033,11 @@ impl UpstreamPool {
 
     /// Resolve a DNS query through the upstream pool.
     ///
-    /// The DO (DNSSEC OK) bit is set on the outgoing query. All
-    /// upstreams are queried concurrently with the configured timeout.
-    /// The first successful response wins; its id is overwritten with
-    /// the original query id before returning.
+    /// The DO (DNSSEC OK) bit is set on the outgoing query. All servers
+    /// are queried concurrently with the configured timeout; if every one
+    /// fails, all backups are, with a timeout of their own. The first
+    /// successful response wins; its id is overwritten with the original
+    /// query id before returning.
     ///
     /// # Errors
     ///
@@ -1025,6 +1052,33 @@ impl UpstreamPool {
         outgoing.set_edns(edns);
 
         let original_id = query.metadata.id;
+        let mut errors = Vec::new();
+        let (servers, backups) = self.upstreams.split_at(self.servers);
+        for (tier, by_backup) in [(servers, false), (backups, true)] {
+            if let Some(mut response) = self.race(tier, &outgoing, &mut errors).await {
+                // Stamp the original query id (DoQ forces id 0).
+                response.metadata.id = original_id;
+                self.resolved.fetch_add(1, Ordering::Relaxed);
+                if by_backup {
+                    self.resolved_by_backup.fetch_add(1, Ordering::Relaxed);
+                }
+                self.consecutive_all_failed.store(0, Ordering::Relaxed);
+                return Ok(response);
+            }
+        }
+        self.all_failed_total.fetch_add(1, Ordering::Relaxed);
+        self.consecutive_all_failed.fetch_add(1, Ordering::Relaxed);
+        Err(Error::AllFailed(errors))
+    }
+
+    /// The first usable answer from `tier`, or `None` with the reason of
+    /// each failure added to `errors`.
+    async fn race(
+        &self,
+        tier: &[Arc<ReconnectingUpstream>],
+        outgoing: &Message,
+        errors: &mut Vec<String>,
+    ) -> Option<Message> {
         // Each send bounds every await inside it by this deadline, so a
         // hang is seen by the upstream's own failure handling (tear-down,
         // reconnect, health counters), not just by the pool.
@@ -1034,8 +1088,8 @@ impl UpstreamPool {
         // when a sibling wins: a cancelled leg would abandon its failure
         // handling, so a slower upstream whose connection died would
         // never notice as long as a faster one kept answering.
-        let (tx, mut rx) = tokio::sync::mpsc::channel(self.upstreams.len());
-        for upstream in &self.upstreams {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(tier.len().max(1));
+        for upstream in tier {
             let msg = outgoing.clone();
             let tx = tx.clone();
             let upstream = Arc::clone(upstream);
@@ -1045,22 +1099,13 @@ impl UpstreamPool {
         }
         drop(tx);
 
-        let mut errors = Vec::new();
         while let Some(result) = rx.recv().await {
             match result {
-                Ok(mut response) => {
-                    // Stamp the original query id (DoQ forces id 0).
-                    response.metadata.id = original_id;
-                    self.resolved.fetch_add(1, Ordering::Relaxed);
-                    self.consecutive_all_failed.store(0, Ordering::Relaxed);
-                    return Ok(response);
-                }
+                Ok(response) => return Some(response),
                 Err(e) => errors.push(e),
             }
         }
-        self.all_failed_total.fetch_add(1, Ordering::Relaxed);
-        self.consecutive_all_failed.fetch_add(1, Ordering::Relaxed);
-        Err(Error::AllFailed(errors))
+        None
     }
 }
 
@@ -1193,12 +1238,22 @@ mod tests {
         assert!(matches!(err, Error::UnsupportedUrl(_)));
     }
 
+    #[test]
+    fn upstream_tls_offers_a_post_quantum_key_exchange_first() {
+        let tls = build_rustls_client_config(&[]).unwrap();
+        assert_eq!(
+            tls.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
     // ── Pool::new validation tests ──────────────────────────────────
 
     #[tokio::test]
     async fn new_rejects_empty_urls() {
         let cfg = UpstreamConfig {
             urls: vec![],
+            backup_urls: vec![],
             bootstrap_ips: vec!["1.1.1.1".parse().unwrap()],
             timeout_ms: 5000,
             extra_roots: Vec::new(),
@@ -1212,6 +1267,7 @@ mod tests {
     async fn new_rejects_zero_timeout() {
         let cfg = UpstreamConfig {
             urls: vec!["https://dns.example.com/dns-query".into()],
+            backup_urls: vec![],
             bootstrap_ips: vec!["1.1.1.1".parse().unwrap()],
             timeout_ms: 0,
             extra_roots: Vec::new(),
@@ -1225,6 +1281,7 @@ mod tests {
     async fn new_rejects_bad_url() {
         let cfg = UpstreamConfig {
             urls: vec!["http://bad-scheme.example.com/dns-query".into()],
+            backup_urls: vec![],
             bootstrap_ips: vec!["1.1.1.1".parse().unwrap()],
             timeout_ms: 5000,
             extra_roots: Vec::new(),
@@ -1238,6 +1295,7 @@ mod tests {
     async fn new_rejects_empty_bootstrap_for_hostname() {
         let cfg = UpstreamConfig {
             urls: vec!["https://dns.example.com/dns-query".into()],
+            backup_urls: vec![],
             bootstrap_ips: vec![],
             timeout_ms: 5000,
             extra_roots: Vec::new(),

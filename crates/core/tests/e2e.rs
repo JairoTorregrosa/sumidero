@@ -31,6 +31,7 @@ async fn pipeline(up: &DnsUpstream, pki: &Pki, db: &Db, rules: &str) -> Pipeline
     .unwrap();
     let pool = UpstreamPool::new(&UpstreamConfig {
         urls: vec![up.doh_url()],
+        backup_urls: vec![],
         bootstrap_ips: vec![],
         timeout_ms: 3000,
         extra_roots: roots,

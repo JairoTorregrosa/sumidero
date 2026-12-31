@@ -371,6 +371,7 @@ pub async fn run(
     let pool = Arc::new(
         UpstreamPool::new(&UpstreamConfig {
             urls: config.upstreams.servers.clone(),
+            backup_urls: config.upstreams.backup.clone(),
             bootstrap_ips: config.upstreams.bootstrap.clone(),
             timeout_ms: config.upstreams.timeout_ms,
             extra_roots: extra_roots.clone(),

@@ -47,6 +47,7 @@ async fn fixture_with(rules: &str, safe_search: SafeSearch, timeout_ms: u64) -> 
     .unwrap();
     let pool = UpstreamPool::new(&UpstreamConfig {
         urls: vec![up.doh_url()],
+        backup_urls: vec![],
         bootstrap_ips: vec![],
         timeout_ms,
         extra_roots: roots,

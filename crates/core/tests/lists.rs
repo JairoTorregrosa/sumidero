@@ -48,6 +48,7 @@ async fn fetcher_trusting(pki: &Pki, upstream: &DnsUpstream, trust: bool) -> Fet
     let roots = sumidero_core::config::read_extra_roots(&cfg).unwrap();
     let pool = UpstreamPool::new(&UpstreamConfig {
         urls: vec![upstream.doh_url()],
+        backup_urls: vec![],
         bootstrap_ips: vec![],
         timeout_ms: 3000,
         extra_roots: roots.clone(),
