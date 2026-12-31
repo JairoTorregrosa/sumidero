@@ -106,17 +106,23 @@ filter in use may block a list host, so check that the file has rules:
 
 ```sh
 new=./target/release/sumidero
-$new --config /etc/sumidero/config.toml check     # names a missing list and its URL
+sudo $new --config /etc/sumidero/config.toml check   # names one missing list and its URL
 sudo curl -fsSL -o /var/lib/sumidero/lists/<name>.txt <url>
-$new --config /etc/sumidero/config.toml check     # "config OK"
 ```
+
+`check` stops at the first missing list: repeat both lines until it says
+"config OK".
 
 The database schema only moves forward: an older binary refuses a newer
 database and does not start. To be able to go back, stop the daemon and
 copy `sumidero.sqlite` (with `-wal` and `-shm`, if present) before the
 first run of the new binary. `log` and `stats` open the database too, so
-they also upgrade it. Going back also means restoring a config that used
-new keys.
+they also upgrade it.
+
+To go back, stop the daemon and delete the current `sumidero.sqlite`,
+`-wal` and `-shm` before copying the backup in: SQLite would replay a
+leftover `-wal` over the older file and corrupt it. Then restore the old
+binary, and the old config if the new one uses new keys.
 
 List hosts are resolved through the configured encrypted upstreams, not
 the host's resolver, so a filtering resolver on the host (Cloudflare

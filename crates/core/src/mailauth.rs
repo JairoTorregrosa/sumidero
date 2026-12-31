@@ -1223,7 +1223,7 @@ fn testing(tags: &Tags) -> bool {
 fn with_reject(tags: &Tags) -> String {
     let mut out = DMARC_REJECT.to_owned();
     for (tag, value) in &tags.tags {
-        if !matches!(tag.as_str(), "v" | "p" | "sp" | "pct" | "t") {
+        if !matches!(tag.as_str(), "v" | "p" | "sp" | "np" | "pct" | "t") {
             let _ = write!(out, "; {tag}={value}");
         }
     }
@@ -1319,6 +1319,31 @@ fn report_dmarc_tags(tags: &Tags, requested: Policy, report: &mut Report) {
             },
             "no sp tag",
             "subdomains without a record of their own follow p",
+        );
+    }
+
+    // RFC 9989 section 4.7: subdomains that do not exist follow np, then
+    // sp, then p.
+    if let Some(np) = tags.get("np") {
+        let (status, detail) = match policy(np) {
+            None => (
+                Status::Fail,
+                "not none, quarantine or reject: receivers may ignore the whole policy",
+            ),
+            Some(made_up) if made_up < requested => (
+                Status::Warn,
+                "mail from subdomains that do not exist is less protected than p",
+            ),
+            Some(_) => (
+                Status::Pass,
+                "subdomains that do not exist are at least as protected as p",
+            ),
+        };
+        report.add(
+            "dmarc.nonexistent_subdomain_policy",
+            status,
+            format!("np={np}"),
+            detail,
         );
     }
 
@@ -2090,6 +2115,21 @@ mod tests {
             ("v=DMARC1; p=reject; pct=20", "dmarc.pct", Status::Warn),
             ("v=DMARC1; p=reject; pct=101", "dmarc.pct", Status::Warn),
             ("v=DMARC1; p=reject; pct=", "dmarc.pct", Status::Warn),
+            (
+                "v=DMARC1; p=reject; np=none",
+                "dmarc.nonexistent_subdomain_policy",
+                Status::Warn,
+            ),
+            (
+                "v=DMARC1; p=quarantine; np=reject",
+                "dmarc.nonexistent_subdomain_policy",
+                Status::Pass,
+            ),
+            (
+                "v=DMARC1; p=reject; np=all",
+                "dmarc.nonexistent_subdomain_policy",
+                Status::Fail,
+            ),
             ("v=DMARC1; p=reject; t=y", "dmarc.policy", Status::Warn),
             ("v=DMARC1; p=quarantine; t=Y", "dmarc.policy", Status::Warn),
             ("v=DMARC1; p=reject; t=n", "dmarc.policy", Status::Pass),
@@ -2163,7 +2203,7 @@ mod tests {
         let report = Zone::bare()
             .set(D, Kind::Mx, records(&[""]))
             .txt(D, &["v=spf1 -all"])
-            .txt("_dmarc.example.com", &["v=DMARC1; p=reject; t=y"])
+            .txt("_dmarc.example.com", &["v=DMARC1; p=reject; np=none; t=y"])
             .audit(&[]);
         assert_eq!(
             published(&report, "dmarc.policy").as_deref(),
