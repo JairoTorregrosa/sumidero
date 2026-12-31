@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hickory_proto::op::{Metadata, ResponseCode};
-use hickory_proto::rr::rdata::{A, AAAA, CNAME, SOA};
+use hickory_proto::rr::rdata::{A, AAAA, CNAME, MX, SOA, TXT};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_server::Server;
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
@@ -143,8 +143,39 @@ struct Zone {
     cnames: HashMap<String, String>,
     /// name → A records.
     a: HashMap<String, Vec<Ipv4Addr>>,
+    /// name → TXT records.
+    txt: HashMap<String, Vec<String>>,
+    /// name → MX hosts ("." for a null MX).
+    mx: HashMap<String, Vec<String>>,
     /// Names answered NXDOMAIN.
     nx: Vec<String>,
+    /// Names answered SERVFAIL while the rest of the zone works.
+    servfail: Vec<String>,
+}
+
+impl Zone {
+    /// The TXT or MX records of `name`; empty when it has none.
+    fn txt_or_mx(&self, name: &str, qtype: RecordType, ttl: u32) -> Vec<Record> {
+        let data: Vec<RData> = match qtype {
+            RecordType::TXT => self.txt.get(name).into_iter().flatten().map(txt).collect(),
+            RecordType::MX => self.mx.get(name).into_iter().flatten().map(mx).collect(),
+            _ => Vec::new(),
+        };
+        data.into_iter()
+            .map(|d| Record::from_rdata(fqdn(name), ttl, d))
+            .collect()
+    }
+}
+
+fn txt(text: impl AsRef<str>) -> RData {
+    RData::TXT(TXT::from_bytes(
+        text.as_ref().as_bytes().chunks(255).collect(),
+    ))
+}
+
+fn mx(host: impl AsRef<str>) -> RData {
+    let host = Name::from_ascii(host.as_ref()).expect("valid MX host");
+    RData::MX(MX::new(10, host))
 }
 
 struct UpstreamState {
@@ -195,7 +226,8 @@ impl RequestHandler for Handler {
             Mode::Delay(d) => tokio::time::sleep(d).await,
             Mode::Answer | Mode::ServFail => {}
         }
-        if mode == Mode::ServFail {
+        let broken = s.zone.lock().expect("zone").servfail.contains(&qname);
+        if mode == Mode::ServFail || broken {
             metadata.response_code = ResponseCode::ServFail;
             return send(&mut response_handle, request, metadata, &[], &[]).await;
         }
@@ -241,9 +273,12 @@ impl RequestHandler for Handler {
                         let ip = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(v4[3]));
                         answers.push(Record::from_rdata(fqdn(&name), ttl, RData::AAAA(AAAA(ip))));
                     }
-                    // NOERROR/NODATA with the SOA, as for a real zone.
-                    _ => authority.push(soa_record(ttl)),
+                    _ => answers.extend(zone.txt_or_mx(&name, qtype, ttl)),
                 }
+            }
+            if answers.is_empty() && authority.is_empty() {
+                // NOERROR/NODATA with the SOA, as for a real zone.
+                authority.push(soa_record(ttl));
             }
             (answers, authority, rcode)
         };
@@ -505,6 +540,32 @@ impl DnsUpstream {
             .expect("zone")
             .a
             .insert(name.into(), ips.to_vec());
+    }
+
+    /// `name` answers these TXT records.
+    pub fn add_txt(&self, name: &str, texts: &[&str]) {
+        self.state
+            .zone
+            .lock()
+            .expect("zone")
+            .txt
+            .insert(name.into(), texts.iter().map(|t| (*t).to_owned()).collect());
+    }
+
+    /// `name` answers these MX hosts, fully qualified ("." is a null MX).
+    pub fn add_mx(&self, name: &str, hosts: &[&str]) {
+        self.state
+            .zone
+            .lock()
+            .expect("zone")
+            .mx
+            .insert(name.into(), hosts.iter().map(|h| (*h).to_owned()).collect());
+    }
+
+    /// `name` answers SERVFAIL.
+    pub fn add_servfail(&self, name: &str) {
+        let mut zone = self.state.zone.lock().expect("zone");
+        zone.servfail.push(name.into());
     }
 
     /// `name` answers NXDOMAIN.

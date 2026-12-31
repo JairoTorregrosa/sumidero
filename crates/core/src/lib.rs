@@ -17,6 +17,7 @@ pub mod daemon;
 pub mod db;
 pub mod failcache;
 pub mod lists;
+pub mod mailauth;
 pub mod safesearch;
 pub mod server;
 pub mod shadow;

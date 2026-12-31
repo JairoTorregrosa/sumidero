@@ -124,6 +124,11 @@ sudo systemctl reload sumidero        # plain SIGHUP, does not wait
 # why was this name blocked? (no sudo needed: filter-only, no database)
 sumidero --config /etc/sumidero/config.toml explain ads.example.com
 
+# does this domain publish sound SPF, DMARC and DKIM? (no sudo needed; asks the
+# config's upstreams) exit 0 nothing failed, 9 a check failed, 10 nothing failed
+# but something could not be verified
+sumidero --config /etc/sumidero/config.toml audit mail example.com --selector s2026
+
 # recent queries and aggregate stats
 sudo sumidero --config /etc/sumidero/config.toml log --limit 50
 sudo sumidero --config /etc/sumidero/config.toml stats --hours 24
